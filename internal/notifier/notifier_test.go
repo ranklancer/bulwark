@@ -9,6 +9,7 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/pkg/types"
@@ -259,6 +260,9 @@ func TestFailureReason_MasksSecretForms(t *testing.T) {
 		{"api_key", "api_key=" + "SECRETVAL19 apikey=" + "SECRETVAL20", []string{"SECRETVAL19", "SECRETVAL20"}},
 		{"env token", "GITHUB_TOKEN=SECRETVAL21", []string{"SECRETVAL21"}},
 		{"query token", "GET https://registry.example.com/v2/?token=SECRETVAL9&foo=bar", []string{"SECRETVAL9"}},
+		{"identitytoken json", `{"identitytoken":"SECRETVAL22"}`, []string{"SECRETVAL22"}},
+		{"passphrase", "cosign passphrase=SECRETVAL23", []string{"SECRETVAL23"}},
+		{"sas sig", "GET https://blob.example.com/x?sv=1&sig=SECRETVAL24&se=2", []string{"SECRETVAL24"}},
 	}
 	for _, c := range cases {
 		got := FailureReason(errors.New(c.in))
@@ -327,5 +331,12 @@ func TestFailureStyling_AllChannels(t *testing.T) {
 	ok := Event{Risk: types.RiskSafe, Action: types.ActionAutoUpdated}
 	if embedFor(ok)["color"] != colorSafe {
 		t.Error("routine success must keep risk colour")
+	}
+}
+
+func TestFailureReason_TruncatesOnRuneBoundary(t *testing.T) {
+	got := FailureReason(errors.New(strings.Repeat("a", 299) + strings.Repeat("é", 10)))
+	if !utf8.ValidString(got) {
+		t.Errorf("truncated reason is not valid UTF-8: %q", got)
 	}
 }

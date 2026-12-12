@@ -16,6 +16,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/ranklancer/bulwark/pkg/types"
 )
@@ -265,9 +266,14 @@ func FailureReason(err error) string {
 	s = bareTokenRe.ReplaceAllString(s, "${1}***")
 	s = bareTokenColonRe.ReplaceAllString(s, "${1}***")
 	s = secretFlagRe.ReplaceAllString(s, "${1}${2} ***")
+	s = secretQueryRe.ReplaceAllString(s, "${1}***")
 	const maxLen = 300
 	if len(s) > maxLen {
-		s = s[:maxLen] + "..."
+		cut := maxLen
+		for cut > 0 && !utf8.RuneStart(s[cut]) {
+			cut--
+		}
+		s = s[:cut] + "..."
 	}
 	return s
 }
@@ -293,12 +299,14 @@ var (
 	// by ":" or "=", optionally quoted with " or '; the value runs to the
 	// next whitespace, quote, "&" or ",". Bare "auth", "key" and "pass" are
 	// deliberately absent: they over-mask diagnostics.
-	secretPairRe = regexp.MustCompile(`(?i)([\w-]*(?:secret|password|passwd|pwd|api[_-]?key|access[_-]?key|private[_-]?key|signature|credentials?|[_-]token)[\w-]*["']?\s*[:=]\s*["']?)[^\s"',&]+`)
+	secretPairRe = regexp.MustCompile(`(?i)([\w-]*(?:secret|password|passwd|pwd|identity[_-]?token|passphrase|api[_-]?key|access[_-]?key|private[_-]?key|signature|credentials?|[_-]token)[\w-]*["']?\s*[:=]\s*["']?)[^\s"',&]+`)
 	// A bare "token" key: "=" always; ":" only when the value is attached,
 	// quoted, or (below) token-like, so "oauth token: unexpected status"
 	// survives.
 	bareTokenRe      = regexp.MustCompile(`(?i)(\btoken["']?\s*=\s*["']?|\btoken["']?:\s*["']|\btoken["']?:)[^\s"',&]+`)
 	bareTokenColonRe = regexp.MustCompile(`(?i)(\btoken["']?:\s+)(?:[\w.~+/=-]*\d[\w.~+/=-]*|[\w.~+/=-]{16,})`)
+	// Signed-URL query parameters (Azure SAS "sig", OAuth "code").
+	secretQueryRe = regexp.MustCompile(`(?i)([?&](?:sig|code|key)=)[^&\s"']+`)
 	// "docker login -p X", "--password X", "password X".
 	secretFlagRe = regexp.MustCompile(`(?i)(^|\s)(-p|--password|--passwd|password)\s+[^\s"',&]+`)
 )
