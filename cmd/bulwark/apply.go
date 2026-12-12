@@ -368,11 +368,21 @@ func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcom
 		case oc.Success:
 			events[i].Action = types.ActionAutoUpdated
 		case oc.Err != nil:
-			// Apply failed and did NOT roll back: the service may be down.
+			// Apply failed with no rollback. The failing stage is unknown
+			// (inspect, verify, hook, pull and snapshot errors all precede
+			// any change to the service), so do not claim the service is
+			// up or down; tell the operator to check.
 			events[i].Action = types.ActionFailed
-			events[i].Rationale = withFailureReason(failureLine("Update failed and was NOT rolled back; check the service", oc.Err), e.Rationale)
+			events[i].Rationale = withFailureReason(didNotCompleteLine(oc.Err), e.Rationale)
 		}
 	}
+}
+
+func didNotCompleteLine(err error) string {
+	if reason := notifier.FailureReason(err); reason != "" {
+		return "Update did not complete: " + reason + ". Check the container's state."
+	}
+	return "Update did not complete. Check the container's state."
 }
 
 func failureLine(prefix string, err error) string {

@@ -255,7 +255,8 @@ func FailureReason(err error) string {
 	}
 	s := strings.Join(strings.Fields(err.Error()), " ")
 	s = urlUserinfoRe.ReplaceAllString(s, "${1}***@")
-	s = secretPairRe.ReplaceAllString(s, "${1}=***")
+	s = authSchemeRe.ReplaceAllString(s, "${1} ***")
+	s = secretPairRe.ReplaceAllString(s, "${1}***")
 	const maxLen = 300
 	if len(s) > maxLen {
 		s = s[:maxLen] + "..."
@@ -263,9 +264,24 @@ func FailureReason(err error) string {
 	return s
 }
 
+// alertRisk is the risk used for colour/priority styling: a failure-class
+// event always styles as BREAKING (the alert level) regardless of its risk.
+func (e Event) alertRisk() types.RiskLevel {
+	if e.IsFailure() {
+		return types.RiskBreaking
+	}
+	return e.Risk
+}
+
 var (
-	urlUserinfoRe = regexp.MustCompile(`(://)[^/\s@]+@`)
-	secretPairRe  = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|api[_-]?key|authorization)=\S+`)
+	// Userinfo runs greedily to the last "@" before the host's first "/", so
+	// a password containing "@" does not leak its tail.
+	urlUserinfoRe = regexp.MustCompile(`(://)[^/\s]*@`)
+	authSchemeRe  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"',&]+`)
+	// A secret-bearing key (name contains token/secret/password/key/...)
+	// followed by ":" or "=", optionally quoted; the value runs to the next
+	// whitespace, quote, "&" or ",".
+	secretPairRe = regexp.MustCompile(`(?i)([\w-]*(?:token|secret|pass(?:word|wd)?|key|signature|credential|auth)[\w-]*"?\s*[:=]\s*"?)[^\s"',&]+`)
 )
 
 // SecurityLine returns a one-line security-urgency summary for rendering,

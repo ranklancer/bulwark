@@ -99,6 +99,9 @@ func TestAdjustEventActions_FailedApplyNotRolledBack(t *testing.T) {
 	if !strings.Contains(events[0].Rationale, "Client.Timeout") || strings.Contains(events[0].Rationale, "abc123") {
 		t.Errorf("failed rationale should carry a scrubbed reason: %q", events[0].Rationale)
 	}
+	if !strings.Contains(events[0].Rationale, "Update did not complete:") || !strings.Contains(events[0].Rationale, "Check the container's state.") || strings.Contains(events[0].Rationale, "NOT rolled back") {
+		t.Errorf("failed rationale wording: %q", events[0].Rationale)
+	}
 	if !strings.Contains(events[0].Rationale, "patch bump") {
 		t.Errorf("original rationale lost: %q", events[0].Rationale)
 	}
@@ -142,5 +145,37 @@ func TestSplitForDigest_FailuresNeverBuffered(t *testing.T) {
 	urgent, buffered := notifier.SplitForDigest(events)
 	if len(urgent) != 2 || len(buffered) != 1 || buffered[0].Container != "ok" {
 		t.Fatalf("urgent=%d buffered=%d", len(urgent), len(buffered))
+	}
+}
+
+func TestFilterByDedup_TrustGateBlock(t *testing.T) {
+	st := openFailureStore(t)
+	now := time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC)
+	ttl := 24 * time.Hour
+	sent := []notifier.DispatchResult{{Notifier: "n", Sent: 1}}
+	avail := notifier.Event{Container: "web", ContainerID: "c1", RegistryDigest: "sha256:new", Risk: types.RiskSafe, Action: types.ActionNeedsReview}
+	markSentEvents(st, []notifier.Event{avail}, sent, now, failureTestLogger())
+
+	blk := avail
+	blk.Action = types.ActionBlocked
+	kept, _ := filterByDedup(st, []notifier.Event{blk}, now.Add(time.Hour), ttl, failureTestLogger())
+	if len(kept) != 1 {
+		t.Fatal("first block after an available record must be delivered")
+	}
+	markSentEvents(st, kept, sent, now.Add(time.Hour), failureTestLogger())
+	kept, silenced := filterByDedup(st, []notifier.Event{blk}, now.Add(2*time.Hour), ttl, failureTestLogger())
+	if len(kept) != 0 || silenced != 1 {
+		t.Fatalf("repeat block within TTL: kept=%d silenced=%d", len(kept), silenced)
+	}
+	kept, _ = filterByDedup(st, []notifier.Event{blk}, now.Add(26*time.Hour), ttl, failureTestLogger())
+	if len(kept) != 1 {
+		t.Fatal("block must repeat after the TTL")
+	}
+	// The block record must not silence the rollback of the same digest.
+	rb := avail
+	rb.Action = types.ActionRolledBack
+	kept, _ = filterByDedup(st, []notifier.Event{rb}, now.Add(2*time.Hour), ttl, failureTestLogger())
+	if len(kept) != 1 {
+		t.Fatal("rollback must never be suppressed")
 	}
 }

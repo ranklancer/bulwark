@@ -229,3 +229,65 @@ func TestFailureReason_ScrubsAndTruncates(t *testing.T) {
 		t.Errorf("reason not truncated: %d", len(long))
 	}
 }
+
+func TestFailureReason_MasksSecretForms(t *testing.T) {
+	cases := []struct {
+		name, in string
+		leaks    []string
+	}{
+		{"access_token", "denied access_token=SECRETVAL1 now", []string{"SECRETVAL1"}},
+		{"client_secret", "client_secret=SECRETVAL2", []string{"SECRETVAL2"}},
+		{"env password", "REGISTRY_PASSWORD=SECRETVAL3 bad", []string{"SECRETVAL3"}},
+		{"bearer", "Authorization: Bearer SECRETVAL4", []string{"SECRETVAL4"}},
+		{"basic", "Authorization: Basic SECRETVAL5", []string{"SECRETVAL5"}},
+		{"json password", `body {"password":"SECRETVAL6","user":"x"}`, []string{"SECRETVAL6"}},
+		{"x-api-key", "x-api-key: SECRETVAL7", []string{"SECRETVAL7"}},
+		{"amz signature", "X-Amz-Signature=SECRETVAL8", []string{"SECRETVAL8"}},
+		{"userinfo with at", "GET https://user:p" + "@ss" + "@registry.example.com/v2/ failed", []string{"p" + "@ss", "ss" + "@", "user:"}},
+		{"query token", "GET https://registry.example.com/v2/?token=SECRETVAL9&foo=bar", []string{"SECRETVAL9"}},
+	}
+	for _, c := range cases {
+		got := FailureReason(errors.New(c.in))
+		for _, l := range c.leaks {
+			if strings.Contains(got, l) {
+				t.Errorf("%s: %q leaks %q", c.name, got, l)
+			}
+		}
+	}
+	if got := FailureReason(errors.New("GET https://registry.example.com/v2/?token=ZZ&foo=bar")); !strings.Contains(got, "foo=bar") || !strings.Contains(got, "registry.example.com") {
+		t.Errorf("non-secret query text lost: %q", got)
+	}
+	for _, keep := range []string{"pull registry.example.com/app:1.2 failed", "context deadline exceeded"} {
+		if got := FailureReason(errors.New(keep)); got != keep {
+			t.Errorf("benign text altered: %q -> %q", keep, got)
+		}
+	}
+}
+
+func TestFailureStyling_AllChannels(t *testing.T) {
+	for _, e := range []Event{
+		{Container: "web", Risk: types.RiskSafe, Action: types.ActionFailed},
+		{Container: "web", Risk: types.RiskSafe, Action: types.ActionRolledBack},
+		{Container: "web", Risk: types.RiskSafe, Action: types.ActionBlocked},
+	} {
+		if p := ntfyPriorityFor(e); p < 4 {
+			t.Errorf("ntfy priority %d for %v", p, e.Action)
+		}
+		if tg := ntfyTagsFor(e); len(tg) != 1 || (tg[0] != "warning" && tg[0] != "rotating_light") {
+			t.Errorf("ntfy tags %v for %v", tg, e.Action)
+		}
+		if embedFor(e)["color"] != colorBreaking {
+			t.Errorf("discord colour for %v", e.Action)
+		}
+		if colorForRisk(e.alertRisk(), e.Action) != "#c0392b" {
+			t.Errorf("smtp colour for %v", e.Action)
+		}
+		if teamsColor(e.alertRisk()) != "attention" {
+			t.Errorf("teams colour for %v", e.Action)
+		}
+	}
+	ok := Event{Risk: types.RiskSafe, Action: types.ActionAutoUpdated}
+	if embedFor(ok)["color"] != colorSafe {
+		t.Error("routine success must keep risk colour")
+	}
+}

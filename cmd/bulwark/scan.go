@@ -276,14 +276,12 @@ func filterByDedup(st *store.Store, events []notifier.Event, now time.Time, ttl 
 	kept := make([]notifier.Event, 0, len(events))
 	silenced := 0
 	for _, e := range events {
-		// Failure-class events (rolled back, apply failed, trust-gate block)
-		// bypass dedup entirely: an earlier "update available" for the same
-		// digest must never silence them, and a failure that recurs every
-		// cycle notifies every cycle until a human acts (retry backoff is a
-		// separate concern). Bypassing is simpler and safer than keying the
-		// dedup record on Action, which would still let an identical failure
-		// be silenced for the TTL.
-		if e.IsFailure() {
+		// Rollbacks and apply failures are outage events and bypass dedup
+		// entirely: an earlier "update available" for the same digest must
+		// never silence them. A trust-gate block is a steady state, so it is
+		// deduped under its own key (see dedupKeyWithLegacy): the first block
+		// is always delivered, repeats at most once per TTL.
+		if e.IsFailure() && e.Action != types.ActionBlocked {
 			kept = append(kept, e)
 			continue
 		}
@@ -542,6 +540,10 @@ func markSentEvents(st *store.Store, events []notifier.Event, results []notifier
 	}
 }
 
+// blockedDedupSuffix marks the dedup key of a trust-gate block; stored
+// records keep the existing shape, only the digest string differs.
+const blockedDedupSuffix = "|blocked"
+
 // dedupKeyWithLegacy returns the new (Container.ID-keyed) primary key plus
 // the legacy (Container.Name-keyed) fallback. Pre-Phase-10 Bulwark keyed
 // dedup state on the container name; existing on-disk records still resolve
@@ -555,8 +557,14 @@ func dedupKeyWithLegacy(e notifier.Event) (primary, legacy store.NotificationKey
 	if id == "" {
 		id = e.Container
 	}
-	primary = store.NotificationKey{ContainerID: id, RegistryDigest: e.RegistryDigest}
-	legacy = store.NotificationKey{ContainerID: e.Container, RegistryDigest: e.RegistryDigest}
+	digest := e.RegistryDigest
+	if e.IsFailure() && e.Action == types.ActionBlocked {
+		// Distinct key so an earlier "update available" record for this
+		// digest does not silence the first trust-gate block.
+		digest += blockedDedupSuffix
+	}
+	primary = store.NotificationKey{ContainerID: id, RegistryDigest: digest}
+	legacy = store.NotificationKey{ContainerID: e.Container, RegistryDigest: digest}
 	return primary, legacy
 }
 
