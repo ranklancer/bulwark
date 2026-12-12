@@ -300,11 +300,13 @@ func TestU10e_LatestDecisionAcrossKeys(t *testing.T) {
 func TestU10e_ApprovalDoesNotSilenceApplyOutcome(t *testing.T) {
 	st, _ := store.Open(t.TempDir())
 	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
-	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionRolledBack}}
-	kept, silenced := filterByApproval(st, ev, map[string]applyOutcome{"sonarr": {RolledBack: true}}, nil, quietLogger())
+	// An AutoUpdated outcome is not a failure: only the apply attempt keeps it.
+	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionAutoUpdated}}
+	kept, silenced := filterByApproval(st, ev, map[string]applyOutcome{"sonarr": {Success: true}}, nil, quietLogger())
 	if len(kept) != 1 || silenced != 0 {
-		t.Fatalf("rollback of an approved digest must notify, kept=%v silenced=%d", kept, silenced)
+		t.Fatalf("the outcome of an approved apply must notify, kept=%v silenced=%d", kept, silenced)
 	}
+	ev[0].Action = types.ActionNeedsReview
 	kept, silenced = filterByApproval(st, ev, nil, nil, quietLogger())
 	if len(kept) != 0 || silenced != 1 {
 		t.Fatalf("with no apply attempt an approval still silences, kept=%v silenced=%d", kept, silenced)

@@ -44,6 +44,10 @@ func assertSnapshotHold(t *testing.T, st *store.Store, out map[string]applyOutco
 	if !ok || !oc.Blocked || oc.Success {
 		t.Fatalf("expected a Blocked outcome, got %+v", out)
 	}
+	// The notification must say why it was held, not blame the trust gate.
+	if !strings.HasPrefix(oc.HoldReason, "snapshot hold: ") || !strings.Contains(oc.HoldReason, wantReason) {
+		t.Fatalf("HoldReason = %q, want the snapshot hold detail containing %q", oc.HoldReason, wantReason)
+	}
 	if len(stub.pullOrder) != 0 {
 		t.Fatalf("a held container must not be pulled, pullOrder=%v", stub.pullOrder)
 	}
