@@ -83,7 +83,12 @@ type Result struct {
 	// pipeline also removes them from the recreated container so they are not
 	// carried forward as explicit labels onto the next image.
 	ImageBakedLabels []string
-	Err              error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// Override is the merged overrides.containers entry for this container
+	// (config.Overrides.ForContainer). Its risk is already folded into
+	// Assessment; the apply pipeline reads its hooks, under the container's
+	// own bulwark.hook.* labels, which win when both are set.
+	Override config.ContainerOverride
+	Err      error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -193,6 +198,12 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 
 	overrides := docker.ParseLabels(c.Labels)
 	overrides.Problems = append(overrides.Problems, labelSourceProblems...)
+	if s.Config != nil {
+		r.Override = s.Config.Overrides.ForContainer(c.Name)
+		// Two matching overrides.containers entries that disagree on a hook
+		// hold the container, exactly like an unusable label.
+		overrides.Problems = append(overrides.Problems, r.Override.Problems...)
+	}
 	if !overrides.Enabled {
 		r.Skipped = true
 		r.SkipReason = "bulwark.enable=false on container"
@@ -210,7 +221,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		return r
 	}
 	if len(overrides.Problems) > 0 {
-		s.logger().Warn("scan: unusable bulwark label(s); container held from auto-apply until fixed",
+		s.logger().Warn("scan: unusable bulwark label(s) or container override; container held from auto-apply until fixed",
 			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
 	}
 
@@ -273,12 +284,16 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		return r
 	}
 
-	// Stack-level YAML override applies first, then per-container label
-	// can still ratchet up (same "never silently downgrade" invariant
+	// Stack-level YAML override applies first, then the per-container YAML
+	// override, then the per-container label; each can still ratchet up (same "never silently downgrade" invariant
 	// every other ratchet in this codebase respects).
 	if stackOverride := s.stackRiskOverride(c); stackOverride > assessment.Level {
 		assessment.Level = stackOverride
 		assessment.Rationale = fmt.Sprintf("Risk pinned to %s by stack override. (%s)", stackOverride, assessment.Rationale)
+	}
+	if cov := r.Override; cov.Risk > assessment.Level {
+		assessment.Level = cov.Risk
+		assessment.Rationale = fmt.Sprintf("Risk pinned to %s by container override %q. (%s)", cov.Risk, cov.RiskPattern, assessment.Rationale)
 	}
 	if overrides.RiskOverride != types.RiskUnknown && overrides.RiskOverride > assessment.Level {
 		// Labels can only ratchet risk *up*, never down — same invariant as
@@ -305,7 +320,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		if assessment.Level < types.RiskReview {
 			assessment.Level = types.RiskReview
 		}
-		assessment.Rationale = "HELD from auto-apply, fix container labels: " +
+		assessment.Rationale = "HELD from auto-apply, fix container labels or overrides: " +
 			strings.Join(overrides.Problems, "; ") + ". (" + assessment.Rationale + ")"
 	}
 	r.Assessment = assessment

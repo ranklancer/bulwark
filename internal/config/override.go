@@ -1,5 +1,18 @@
 package config
 
+import (
+	"errors"
+	"fmt"
+	"path"
+	"path/filepath"
+	"sort"
+	"strings"
+	"unicode"
+
+	"github.com/ranklancer/bulwark/internal/hooks"
+	"github.com/ranklancer/bulwark/pkg/types"
+)
+
 // UISettings carries the UI-mutable subset of a Config. Pointer fields
 // signal "not set, fall back to the yaml-loaded value"; non-nil fields
 // replace the corresponding yaml setting. Mirrors
@@ -174,4 +187,120 @@ func (c *Config) WithUISettings(o *UISettings) *Config {
 		}
 	}
 	return &out
+}
+
+// ContainerOverride is the merged view of every overrides.containers entry
+// whose name pattern matches one container. Build it with
+// Overrides.ForContainer.
+//
+// Merge rules, chosen so the result never depends on map order and never
+// silently picks one of two operator intents:
+//   - Risk is the highest risk_override among the matching entries. Like
+//     every other risk override it can only raise the classifier's verdict.
+//   - Each hook is taken from the matching entries that set it. When two
+//     matching entries set the same hook to different paths, the hook is left
+//     empty and the clash is reported in Problems; the scanner then holds the
+//     container from auto-apply until the config is fixed (fail closed).
+type ContainerOverride struct {
+	Risk           types.RiskLevel // RiskUnknown when no matching entry sets risk_override
+	RiskPattern    string          // the pattern that supplied Risk
+	PreUpdateHook  string
+	PostUpdateHook string
+	RollbackHook   string
+	// Patterns lists every matching overrides.containers key, sorted.
+	Patterns []string
+	// Problems lists conflicts between matching entries.
+	Problems []string
+}
+
+// ForContainer merges every overrides.containers entry whose key matches the
+// container name. Keys are path.Match glob patterns ("*-db", "postgres-?"),
+// so a plain name matches only itself. Names are Docker container names
+// without the leading slash.
+func (o Overrides) ForContainer(name string) ContainerOverride {
+	var out ContainerOverride
+	if name == "" || len(o.Containers) == 0 {
+		return out
+	}
+	for pattern := range o.Containers {
+		if ok, err := path.Match(pattern, name); err == nil && ok {
+			out.Patterns = append(out.Patterns, pattern)
+		}
+	}
+	sort.Strings(out.Patterns)
+	hookFrom := map[string]string{}
+	mergeHook := func(field, pattern, value string, slot *string) {
+		if value == "" {
+			return
+		}
+		prev, seen := hookFrom[field]
+		switch {
+		case !seen:
+			hookFrom[field] = pattern
+			*slot = value
+		case prev == "":
+			// already in conflict; stays empty
+		case *slot != value:
+			out.Problems = append(out.Problems, fmt.Sprintf(
+				"overrides.containers %q and %q set different %s for this container", prev, pattern, field))
+			hookFrom[field] = ""
+			*slot = ""
+		}
+	}
+	for _, pattern := range out.Patterns {
+		ov := o.Containers[pattern]
+		if lvl := types.ParseRiskLevel(ov.RiskOverride); lvl != types.RiskUnknown && lvl > out.Risk {
+			out.Risk = lvl
+			out.RiskPattern = pattern
+		}
+		mergeHook("pre_update_hook", pattern, ov.PreUpdateHook, &out.PreUpdateHook)
+		mergeHook("post_update_hook", pattern, ov.PostUpdateHook, &out.PostUpdateHook)
+		mergeHook("rollback_hook", pattern, ov.RollbackHook, &out.RollbackHook)
+	}
+	return out
+}
+
+// validateContainerOverrides checks overrides.containers at startup: every key
+// must be a valid glob, risk_override must parse, and every hook must be an
+// absolute path inside hooks_root. The hook runner still re-checks the
+// symlink-resolved path at run time; this only moves the obvious mistakes to
+// startup so a backup hook never turns out to be dead on the first update.
+func (c *Config) validateContainerOverrides() error {
+	root := strings.TrimSpace(c.Hooks.HooksRoot)
+	if root == "" {
+		root = hooks.DefaultHooksRoot
+	}
+	root = filepath.Clean(root)
+	keys := make([]string, 0, len(c.Overrides.Containers))
+	for k := range c.Overrides.Containers {
+		keys = append(keys, k)
+	}
+	sort.Strings(keys)
+	for _, key := range keys {
+		ov := c.Overrides.Containers[key]
+		if strings.TrimSpace(key) == "" {
+			return errors.New("overrides.containers has an empty container name")
+		}
+		if _, err := path.Match(key, ""); err != nil {
+			return fmt.Errorf("overrides.containers.%s: %q is not a valid name pattern: %w", key, key, err)
+		}
+		if ov.RiskOverride != "" && types.ParseRiskLevel(ov.RiskOverride) == types.RiskUnknown {
+			return fmt.Errorf("overrides.containers.%s.risk_override %q is invalid", key, ov.RiskOverride)
+		}
+		for field, p := range map[string]string{
+			"pre_update_hook": ov.PreUpdateHook, "post_update_hook": ov.PostUpdateHook, "rollback_hook": ov.RollbackHook,
+		} {
+			if p == "" {
+				continue
+			}
+			if strings.ContainsFunc(p, unicode.IsControl) || !filepath.IsAbs(p) {
+				return fmt.Errorf("overrides.containers.%s.%s %q must be an absolute path", key, field, p)
+			}
+			rel, err := filepath.Rel(root, filepath.Clean(p))
+			if err != nil || rel == "." || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+				return fmt.Errorf("overrides.containers.%s.%s %q is outside hooks.hooks_root %s", key, field, p, root)
+			}
+		}
+	}
+	return nil
 }
