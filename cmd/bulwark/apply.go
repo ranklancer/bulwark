@@ -179,7 +179,7 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			logger.Warn("apply: held, snapshot wanted but no target", "container", r.Container.Name, "image", r.Container.Image, "reason", hold)
 			st.Audit(store.AuditEvent{Action: store.ActionApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
 			bus.Publish(api.Event{Type: api.EventApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
-			out[r.Container.Name] = applyOutcome{Blocked: true, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+			out[r.Container.Name] = applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
 			continue
 		}
 		if target != "" {
