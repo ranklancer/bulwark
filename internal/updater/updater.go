@@ -340,6 +340,33 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
+	autoInferred := false
+	// --- 1.45. Auto-infer SnapshotTarget when the operator opted in via
+	// the bulwark.snapshot.auto label and didn't supply an explicit
+	// dataset. A miss or a refusal (shared dataset, no mount table)
+	// aborts here, before any container change: the operator asked for
+	// a data snapshot, so proceeding without one would be a silent
+	// downgrade. It runs before the pre-update hook and the pull so a
+	// refusal leaves no side effects. With no snapshot backend at all
+	// (an explicit operator opt-out at startup) it only warns.
+	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots == nil {
+		logger.Warn("updater: snapshot auto-infer requested but no snapshot backend is active; updating without a snapshot",
+			"container", originalName)
+	}
+	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots != nil {
+		target, err := u.inferSnapshotTarget(ctx, insp)
+		if err != nil {
+			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
+			logger.Warn("updater: snapshot auto-infer refused; update not applied",
+				"container", originalName, "err", err)
+			return res
+		}
+		opts.SnapshotTarget = target
+		autoInferred = true
+		logger.Info("updater: snapshot auto-infer matched",
+			"container", originalName, "target", target)
+	}
+
 	// --- 1.5. Pre-update hook ----------------------------------------------
 	// Runs BEFORE pull so users can drain connections / take application-
 	// level snapshots before any system mutations happen. Failure aborts.
@@ -363,34 +390,25 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
-	// --- 2.4. Auto-infer SnapshotTarget when the operator opted in via
-	// the bulwark.snapshot.auto label and didn't supply an explicit
-	// dataset. Walks the container's HostConfig.Binds against the
-	// daemon's mount table; the first bind whose source lives on a
-	// snapshot-capable filesystem (zfs / btrfs) wins. No-op when the
-	// mount table is nil or the container has no bind mounts.
-	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" {
-		if u.MountTable == nil {
-			logger.Warn("updater: snapshot auto-infer requested but no MountTable wired", "container", originalName)
-		} else {
-			binds, err := detect.ParseHostConfigBinds(insp.HostConfig)
-			if err != nil {
-				logger.Warn("updater: snapshot auto-infer: parse binds", "container", originalName, "err", err)
-			} else if target, ok := detect.InferTargetFromBinds(binds, u.MountTable); ok {
-				opts.SnapshotTarget = target
-				logger.Info("updater: snapshot auto-infer matched",
-					"container", originalName, "target", target)
-			} else {
-				logger.Info("updater: snapshot auto-infer: no matching bind on a known fs", "container", originalName)
-			}
-		}
-	}
-
 	// --- 2.5. Take a filesystem snapshot, if configured ---------------------
 	// We do this AFTER inspect (so we know we'll proceed) but BEFORE
 	// stopping the container, so the snapshot captures a quiescent-as-
 	// possible state of the volume. (We can't quiesce running data without
 	// stopping the container; this is a best-effort point-in-time copy.)
+	// An auto-inferred target is checked again here: a container that
+	// started during the pull may now share the dataset.
+	if autoInferred {
+		again, err := u.inferSnapshotTarget(ctx, insp)
+		if err != nil || again != opts.SnapshotTarget {
+			if err == nil {
+				err = fmt.Errorf("target changed from %s to %s", opts.SnapshotTarget, again)
+			}
+			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
+			logger.Warn("updater: snapshot auto-infer refused on re-check; update not applied",
+				"container", originalName, "err", err)
+			return res
+		}
+	}
 	if u.Snapshots != nil && opts.SnapshotTarget != "" {
 		label := opts.SnapshotLabel
 		if label == "" {
