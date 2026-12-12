@@ -104,7 +104,7 @@ func (s *Store) TrustLabels(name string, labels map[string]string, now time.Time
 		for k, v := range labels {
 			rec[k] = TrustedLabel{Value: v, RecordedAt: now}
 		}
-		if err := validateTrustedSet(rec, now); err != nil {
+		if err := validateTrustedSet(rec, labels, now); err != nil {
 			return err
 		}
 		d.TrustedLabels[name] = rec
@@ -160,7 +160,11 @@ func validateContainerName(name string) error {
 
 // validateTrustedSet checks that a container's whole record could be
 // honoured, using the same parser the scanner uses for live labels.
-func validateTrustedSet(rec map[string]TrustedLabel, now time.Time) error {
+//
+// The expiry bounds apply only when this call records the expiry: a break-glass
+// recorded earlier that has since expired is a normal end of life and must not
+// stop the operator recording an unrelated label for the container.
+func validateTrustedSet(rec map[string]TrustedLabel, given map[string]string, now time.Time) error {
 	kv := make(map[string]string, len(rec))
 	for k, v := range rec {
 		kv[k] = v.Value
@@ -172,7 +176,7 @@ func validateTrustedSet(rec map[string]TrustedLabel, now time.Time) error {
 	// is a mistake: it could never be honoured.
 	// Both bounds are checked against the caller's clock too (ParseLabels
 	// reads the wall clock).
-	if raw, ok := kv["bulwark.verify.break-glass-expires"]; ok {
+	if raw, ok := given["bulwark.verify.break-glass-expires"]; ok {
 		exp, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
 		if err == nil && !now.Before(exp) {
 			return fmt.Errorf("configstore: bulwark.verify.break-glass-expires=%q is already in the past", raw)

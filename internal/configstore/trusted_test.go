@@ -388,3 +388,38 @@ func TestLoadOrGenerateKey_ConcurrentFirstUseAgrees(t *testing.T) {
 		}
 	}
 }
+
+// A config.key that exists but cannot be read (a dangling symlink) is an
+// error, not an endless retry.
+func TestLoadOrGenerateKey_DanglingSymlink(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.Symlink(filepath.Join(dir, "missing"), filepath.Join(dir, KeyFileName)); err != nil {
+		t.Fatal(err)
+	}
+	done := make(chan error, 1)
+	go func() { _, err := LoadOrGenerateKey(dir); done <- err }()
+	select {
+	case err := <-done:
+		if err == nil || !strings.Contains(err.Error(), "cannot be read") {
+			t.Fatalf("err = %v, want a clear error", err)
+		}
+	case <-time.After(3 * time.Second):
+		t.Fatal("LoadOrGenerateKey did not return")
+	}
+}
+
+// An expired break-glass already on record does not stop the operator
+// recording another label for the container.
+func TestTrustLabels_ExpiredRecordDoesNotBlockOthers(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	then := time.Now().Add(-2 * time.Hour)
+	if err := s.TrustLabels("c", map[string]string{tlBG: "r", tlExp: then.Add(time.Hour).UTC().Format(time.RFC3339)}, then); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TrustLabels("c", map[string]string{"bulwark.hook.pre-update": "/hooks/a.sh"}, time.Now()); err != nil {
+		t.Fatalf("an expired break-glass on record must not block an unrelated record: %v", err)
+	}
+}

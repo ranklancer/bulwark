@@ -53,7 +53,7 @@ type Store struct {
 // Open reads the encrypted store from <dataDir>/config.enc, decrypting it
 // with the key at <dataDir>/config.key (generated on first use). When the
 // .enc file does not exist yet, an empty store is returned and persisted
-// on the next Save() — this lets callers treat Open() as a constructor
+// on the next Mutate() — this lets callers treat Open() as a constructor
 // that always returns a usable Store.
 func Open(dataDir string) (*Store, error) {
 	if dataDir == "" {
@@ -152,7 +152,8 @@ func (s *Store) readDisk() (d Data, found bool, err error) {
 
 // Reload re-reads the store from disk, picking up writes made by another
 // process (the "bulwark labels" CLI writes trust-label records while the
-// daemon runs). When the file does not exist the in-memory state is kept.
+// daemon runs). When the file does not exist the other sections are kept
+// but the trust-label record is cleared (see adoptDisk).
 // On error the in-memory state is left unchanged and the error returned;
 // callers that make trust decisions must then treat the record as
 // unavailable (fail closed), not keep using a possibly revoked one.

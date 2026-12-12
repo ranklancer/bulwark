@@ -21,13 +21,23 @@
 package configstore
 
 import (
+	"bytes"
 	"crypto/rand"
 	"errors"
 	"fmt"
 	"io"
 	"os"
 	"path/filepath"
+	"syscall"
 )
+
+// noHardLinks reports whether a link(2) failure means the filesystem does not
+// support hard links (as opposed to the target already existing).
+func noHardLinks(err error) bool {
+	return errors.Is(err, syscall.EPERM) || errors.Is(err, syscall.ENOTSUP) ||
+		errors.Is(err, syscall.EOPNOTSUPP) || errors.Is(err, syscall.EXDEV) ||
+		errors.Is(err, syscall.EMLINK)
+}
 
 // KeyFileName is the basename of the on-disk key file. Kept exported so
 // tests + operators have a single source of truth.
@@ -66,8 +76,17 @@ func LoadOrGenerateKey(dataDir string) ([]byte, error) {
 	if err := writeKeyAtomic(path, key); err != nil {
 		if errors.Is(err, os.ErrExist) {
 			// Another process (the daemon, or a "bulwark labels" run)
-			// installed a key first: use that one, never a second.
-			return LoadOrGenerateKey(dataDir)
+			// installed a key first: use that one, never a second. Read
+			// it once; something that exists yet reads as missing (a
+			// dangling symlink) is an error, not a reason to retry.
+			data, rerr := os.ReadFile(path) // #nosec G304 -- bulwark's own keystore under the data dir
+			if rerr != nil {
+				return nil, fmt.Errorf("configstore: %s exists but cannot be read (dangling symlink?): %w", path, rerr)
+			}
+			if len(data) != KeyLen {
+				return nil, fmt.Errorf("configstore: key file %s has wrong size (%d bytes; expected %d) — refusing to proceed", path, len(data), KeyLen)
+			}
+			return data, nil
 		}
 		return nil, err
 	}
@@ -104,12 +123,18 @@ func writeKeyAtomic(path string, key []byte) error {
 	// so two processes starting on a fresh data dir cannot each install
 	// their own key and leave a store neither can decrypt.
 	err = os.Link(tmpName, path)
-	if err != nil && !errors.Is(err, os.ErrExist) {
-		// A filesystem without hard links: fall back to rename, which
-		// leaves only the (much narrower) first-start race.
+	if err != nil && noHardLinks(err) {
+		// A filesystem without hard links: fall back to rename, then
+		// check that the key on disk is ours. If another process
+		// installed one in between and ours replaced it, theirs may
+		// already encrypt a store, so fail rather than keep two keys.
 		if rerr := os.Rename(tmpName, path); rerr != nil {
 			cleanup()
 			return fmt.Errorf("configstore: install key: %w", rerr)
+		}
+		got, rerr := os.ReadFile(path) // #nosec G304 -- bulwark's own keystore under the data dir
+		if rerr != nil || !bytes.Equal(got, key) {
+			return fmt.Errorf("configstore: install key: %s changed while it was being created; restart so every process uses one key", path)
 		}
 		return nil
 	}
