@@ -215,14 +215,14 @@ func TestApply_HappyPath_NoHealthcheck(t *testing.T) {
 	}
 
 	// Expected operation order:
-	//   inspect old → pull → inspect old image (create config) → stop old →
+	//   inspect old → inspect old image (create config) → pull → stop old →
 	//   rename old → create new → start new → inspect new (health) ... →
 	//   remove old.
 	// Inspect runs first so we know OldImage for hook context before pulling.
 	want := []string{
 		"inspect:old-id",
-		"pull:lscr.io/linuxserver/sonarr:4.0.11-ls47",
 		"inspect-image:sha256:old-old-id",
+		"pull:lscr.io/linuxserver/sonarr:4.0.11-ls47",
 		"stop:old-id",
 		"rename:old-id->sonarr-bulwark-old",
 		"create:sonarr",
@@ -849,7 +849,7 @@ func TestApply_OldImageUnavailable_AbortsBeforeStop(t *testing.T) {
 				t.Error("RolledBack = true; nothing was changed so nothing should roll back")
 			}
 			for _, op := range fd.ops {
-				if strings.HasPrefix(op, "stop:") || strings.HasPrefix(op, "rename:") || strings.HasPrefix(op, "create:") {
+				if strings.HasPrefix(op, "pull:") || strings.HasPrefix(op, "stop:") || strings.HasPrefix(op, "rename:") || strings.HasPrefix(op, "create:") {
 					t.Errorf("mutating op %q ran; ops: %v", op, fd.ops)
 				}
 			}

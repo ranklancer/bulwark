@@ -247,6 +247,18 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
+	// --- 1.45. Build the create config before touching the container ------
+	// The new container's config is the old one minus the old image's
+	// defaults, so it needs only the old image's config. Building it here,
+	// before the pre-update hook, the pull and the stop, means a missing
+	// image or a config we cannot rebuild faithfully aborts with nothing
+	// changed and the old container still running.
+	createCfg, err := u.buildCreateConfig(ctx, insp, targetImage)
+	if err != nil {
+		res.Err = fmt.Errorf("build create config: %w", err)
+		return res
+	}
+
 	// --- 1.5. Pre-update hook ----------------------------------------------
 	// Runs BEFORE pull so users can drain connections / take application-
 	// level snapshots before any system mutations happen. Failure aborts.
@@ -267,17 +279,6 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	logger.Info("updater: pulling image", "image", targetImage)
 	if err := u.Docker.PullImage(ctx, targetImage); err != nil {
 		res.Err = fmt.Errorf("pull: %w", err)
-		return res
-	}
-
-	// --- 1.6. Build the create config before touching the container ------
-	// The new container's config is the old one minus the old image's
-	// defaults, so it needs the old image's config. Building it here, before
-	// stop, means a missing image or a config we cannot rebuild faithfully
-	// aborts with the old container still running.
-	createCfg, err := u.buildCreateConfig(ctx, insp, targetImage)
-	if err != nil {
-		res.Err = fmt.Errorf("build create config: %w", err)
 		return res
 	}
 

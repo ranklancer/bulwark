@@ -279,3 +279,47 @@ func TestRecreate_KeepsUserDeclaredConfig(t *testing.T) {
 		t.Errorf("port 8080 binding = %q, want published on 127.0.0.1", got)
 	}
 }
+
+// `--mount type=volume,dst=/data` and Compose's `volumes: [/data]` both
+// declare a HostConfig.Mounts volume with no Source. Recreating that as-is
+// makes the daemon create a fresh volume; the old one must be reattached.
+func TestRecreate_SourcelessDeclaredVolume(t *testing.T) {
+	const name = "bulwark-it-recreate-mount"
+	reg := localRegistry(t)
+	v1 := reg + "/bulwark-it/recreate-mount:v1"
+	v2 := reg + "/bulwark-it/recreate-mount:v2"
+	buildAndPush(t, v1, recreateV1)
+	buildAndPush(t, v2, recreateV2)
+	_, _ = exec.Command("docker", "rm", "-f", name).CombinedOutput()
+
+	id := dockerCLI(t, "run", "-d", "--name", name, "--mount", "type=volume,dst=/data", v1)
+	t.Cleanup(func() {
+		_, _ = exec.Command("docker", "rm", "-f", "-v", name).CombinedOutput()
+		_, _ = exec.Command("docker", "rm", "-f", "-v", id).CombinedOutput()
+	})
+	waitForLog(t, id, "started v1")
+	if got := dockerCLI(t, "inspect", "-f", `{{json .HostConfig.Mounts}}`, id); !strings.Contains(got, `"Target":"/data"`) || strings.Contains(got, `"Source":"`) {
+		t.Fatalf("precondition: HostConfig.Mounts = %s, want a source-less volume at /data", got)
+	}
+	oldVolume := dockerCLI(t, "inspect", "-f", `{{range .Mounts}}{{.Name}}{{end}}`, id)
+
+	u := &updater.Updater{
+		Docker:         docker.New(""),
+		StartupGrace:   time.Second,
+		HealthInterval: 500 * time.Millisecond,
+		HealthTimeout:  30 * time.Second,
+		StopTimeoutSec: 2,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res := u.ApplyWithOptions(ctx, id, v2, updater.ApplyOptions{})
+	if res.Err != nil || res.RolledBack {
+		t.Fatalf("apply: err=%v rolledBack=%v", res.Err, res.RolledBack)
+	}
+	if got := dockerCLI(t, "inspect", "-f", `{{range .Mounts}}{{.Name}}{{end}}`, res.NewContainerID); got != oldVolume {
+		t.Errorf("new container volume = %q, want the old %q", got, oldVolume)
+	}
+	if got := dockerCLI(t, "exec", res.NewContainerID, "cat", "/data/marker"); got != "written-by-v1" {
+		t.Errorf("marker after update = %q, want written-by-v1", got)
+	}
+}

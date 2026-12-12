@@ -311,34 +311,9 @@ func NewCreateConfigFromInspect(insp *ContainerInspect, oldImage *ImageInspect, 
 		return CreateContainerConfig{}, fmt.Errorf("docker: encode merged Config: %w", err)
 	}
 
-	hostCfgBytes := insp.HostConfig
-	carried, err := anonymousVolumeMounts(insp.Mounts, hostCfg)
+	hostCfgBytes, err := reattachVolumes(insp.HostConfig, insp.Mounts, hostCfg)
 	if err != nil {
 		return CreateContainerConfig{}, err
-	}
-	if len(carried) > 0 {
-		if hostCfg == nil {
-			hostCfg = map[string]json.RawMessage{}
-		}
-		var existing []json.RawMessage
-		if raw, ok := hostCfg["Mounts"]; ok && string(raw) != "null" {
-			if err := json.Unmarshal(raw, &existing); err != nil {
-				return CreateContainerConfig{}, fmt.Errorf("docker: decode HostConfig.Mounts: %w", err)
-			}
-		}
-		for _, m := range carried {
-			b, err := json.Marshal(m)
-			if err != nil {
-				return CreateContainerConfig{}, fmt.Errorf("docker: encode carried mount: %w", err)
-			}
-			existing = append(existing, b)
-		}
-		if hostCfg["Mounts"], err = json.Marshal(existing); err != nil {
-			return CreateContainerConfig{}, fmt.Errorf("docker: encode HostConfig.Mounts: %w", err)
-		}
-		if hostCfgBytes, err = json.Marshal(hostCfg); err != nil {
-			return CreateContainerConfig{}, fmt.Errorf("docker: encode HostConfig: %w", err)
-		}
 	}
 
 	// Build NetworkingConfig.EndpointsConfig from NetworkSettings.Networks.
@@ -364,7 +339,8 @@ func NewCreateConfigFromInspect(insp *ContainerInspect, oldImage *ImageInspect, 
 
 // imageDefaultScalars are Config fields the daemon fills from the image when
 // the create request leaves them empty; equal means "inherited".
-var imageDefaultScalars = []string{"WorkingDir", "User", "StopSignal", "Shell", "OnBuild", "ArgsEscaped"}
+// (Shell and OnBuild are never inherited, so they are always user-set.)
+var imageDefaultScalars = []string{"WorkingDir", "User", "StopSignal"}
 
 // subtractImageDefaults removes from cfg every value that equals the old
 // image's default, so the daemon fills that field from the new image.
@@ -378,10 +354,14 @@ func subtractImageDefaults(cfg, img, hostCfg map[string]json.RawMessage) error {
 	// Entrypoint and Cmd: the daemon only inherits the image's Cmd when
 	// the create request sets no Entrypoint, so Cmd is a default only
 	// when Entrypoint is (Watchtower's rule).
-	if jsonEqual(cfg["Entrypoint"], img["Entrypoint"]) {
+	// An explicit empty Entrypoint ([]) tells the daemon not to inherit
+	// one, so it is a user setting even when the old image had none.
+	if string(cfg["Entrypoint"]) != "[]" && jsonEqual(cfg["Entrypoint"], img["Entrypoint"]) {
 		delete(cfg, "Entrypoint")
 		if jsonEqual(cfg["Cmd"], img["Cmd"]) {
 			delete(cfg, "Cmd")
+			// The daemon inherits ArgsEscaped together with Cmd.
+			delete(cfg, "ArgsEscaped")
 		}
 	}
 
@@ -589,12 +569,147 @@ type carriedMount struct {
 	ReadOnly bool   `json:"ReadOnly,omitempty"`
 }
 
-// anonymousVolumeMounts returns the container's volume mounts that are not
-// declared by HostConfig.Binds or HostConfig.Mounts: anonymous volumes
-// created from an image VOLUME or a bare `-v /path`. Without them in the
-// create request the daemon would give the new container a fresh, empty
-// volume and strand the data in a dangling one.
-func anonymousVolumeMounts(mountsRaw json.RawMessage, hostCfg map[string]json.RawMessage) ([]carriedMount, error) {
+// resolvedVolume is a volume the container actually has mounted, from the
+// inspect's top-level Mounts.
+type resolvedVolume struct {
+	Name   string
+	Target string
+	RW     bool
+}
+
+// reattachVolumes returns the HostConfig for the new container with every
+// volume the old container has mounted pinned to that same volume by name.
+// An anonymous volume, whether it came from an image VOLUME, a bare
+// `-v /path`, a source-less `--mount type=volume,dst=/path`, or Compose's
+// `volumes: [/path]` (a HostConfig.Mounts entry with no Source), is
+// otherwise recreated fresh and empty, and its data is stranded in a
+// dangling volume. Compose's own recreate fills those sources in from the
+// old container the same way.
+//
+// Three cases:
+//   - a Binds entry with no source ("/data") becomes "<name>:/data";
+//   - a HostConfig.Mounts volume entry with no Source gets Source=<name>;
+//   - a mounted volume that HostConfig does not declare at all is appended
+//     to HostConfig.Mounts.
+//
+// Declared mounts that already name their source are left alone. A volume
+// reattached by name is no longer anonymous to the daemon, so `docker rm -v`
+// on the new container keeps it: that can leak a volume, never lose data.
+//
+// Returns orig unchanged when nothing needs reattaching. Fails closed when a
+// volume or a source-less declaration cannot be matched to a named volume.
+func reattachVolumes(orig, mountsRaw json.RawMessage, hostCfg map[string]json.RawMessage) (json.RawMessage, error) {
+	volumes, err := resolvedVolumes(mountsRaw)
+	if err != nil {
+		return nil, err
+	}
+	if len(volumes) == 0 {
+		return orig, nil
+	}
+	byTarget := make(map[string]resolvedVolume, len(volumes))
+	for _, v := range volumes {
+		byTarget[v.Target] = v
+	}
+	lookup := func(where, target string) (string, error) {
+		v, ok := byTarget[path.Clean(target)]
+		if !ok {
+			return "", fmt.Errorf("docker: %s at %s has no source and no mounted volume to reattach; refusing to recreate", where, target)
+		}
+		return v.Name, nil
+	}
+	if hostCfg == nil {
+		hostCfg = map[string]json.RawMessage{}
+	}
+	changed := false
+	declared := map[string]bool{}
+
+	if raw, ok := hostCfg["Binds"]; ok && string(raw) != "null" {
+		var binds []string
+		if err := json.Unmarshal(raw, &binds); err != nil {
+			return nil, fmt.Errorf("docker: decode HostConfig.Binds: %w", err)
+		}
+		for i, b := range binds {
+			parts := strings.Split(b, ":")
+			if len(parts) >= 2 {
+				declared[path.Clean(parts[1])] = true
+				continue
+			}
+			declared[path.Clean(b)] = true
+			name, err := lookup("bind", b)
+			if err != nil {
+				return nil, err
+			}
+			binds[i] = name + ":" + b
+			changed = true
+		}
+		if changed {
+			if hostCfg["Binds"], err = json.Marshal(binds); err != nil {
+				return nil, fmt.Errorf("docker: encode HostConfig.Binds: %w", err)
+			}
+		}
+	}
+
+	var mounts []map[string]json.RawMessage
+	if raw, ok := hostCfg["Mounts"]; ok && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &mounts); err != nil {
+			return nil, fmt.Errorf("docker: decode HostConfig.Mounts: %w", err)
+		}
+	}
+	mountsChanged := false
+	for _, m := range mounts {
+		var typ, source, target string
+		for k, dst := range map[string]*string{"Type": &typ, "Source": &source, "Target": &target} {
+			if raw, ok := m[k]; ok && string(raw) != "null" {
+				if err := json.Unmarshal(raw, dst); err != nil {
+					return nil, fmt.Errorf("docker: decode HostConfig.Mounts %s: %w", k, err)
+				}
+			}
+		}
+		declared[path.Clean(target)] = true
+		if typ != "volume" || source != "" {
+			continue
+		}
+		name, err := lookup("volume mount", target)
+		if err != nil {
+			return nil, err
+		}
+		if m["Source"], err = json.Marshal(name); err != nil {
+			return nil, fmt.Errorf("docker: encode mount source: %w", err)
+		}
+		mountsChanged = true
+	}
+	for _, v := range volumes {
+		if declared[v.Target] {
+			continue
+		}
+		b, err := json.Marshal(carriedMount{Type: "volume", Source: v.Name, Target: v.Target, ReadOnly: !v.RW})
+		if err != nil {
+			return nil, fmt.Errorf("docker: encode carried mount: %w", err)
+		}
+		var m map[string]json.RawMessage
+		_ = json.Unmarshal(b, &m)
+		mounts = append(mounts, m)
+		mountsChanged = true
+	}
+	if mountsChanged {
+		if hostCfg["Mounts"], err = json.Marshal(mounts); err != nil {
+			return nil, fmt.Errorf("docker: encode HostConfig.Mounts: %w", err)
+		}
+		changed = true
+	}
+	if !changed {
+		return orig, nil
+	}
+	out, err := json.Marshal(hostCfg)
+	if err != nil {
+		return nil, fmt.Errorf("docker: encode HostConfig: %w", err)
+	}
+	return out, nil
+}
+
+// resolvedVolumes returns the container's mounted volumes in inspect order.
+// A volume with no name cannot be reattached, so it is an error.
+func resolvedVolumes(mountsRaw json.RawMessage) ([]resolvedVolume, error) {
 	if len(mountsRaw) == 0 || string(mountsRaw) == "null" {
 		return nil, nil
 	}
@@ -607,57 +722,15 @@ func anonymousVolumeMounts(mountsRaw json.RawMessage, hostCfg map[string]json.Ra
 	if err := json.Unmarshal(mountsRaw, &mounts); err != nil {
 		return nil, fmt.Errorf("docker: decode Mounts: %w", err)
 	}
-	declared, err := declaredMountTargets(hostCfg)
-	if err != nil {
-		return nil, err
-	}
-	var out []carriedMount
+	var out []resolvedVolume
 	for _, m := range mounts {
 		if m.Type != "volume" {
 			continue
 		}
-		dst := path.Clean(m.Destination)
-		if declared[dst] {
-			continue
-		}
 		if m.Name == "" {
-			// A volume we cannot name cannot be reattached; recreating
-			// would silently orphan its data.
 			return nil, fmt.Errorf("docker: volume mount at %s has no name; refusing to recreate without it", m.Destination)
 		}
-		out = append(out, carriedMount{Type: "volume", Source: m.Name, Target: dst, ReadOnly: !m.RW})
-	}
-	return out, nil
-}
-
-// declaredMountTargets returns the container paths HostConfig already
-// mounts through Binds ("src:dst[:opts]") or Mounts.
-func declaredMountTargets(hostCfg map[string]json.RawMessage) (map[string]bool, error) {
-	out := map[string]bool{}
-	if raw, ok := hostCfg["Binds"]; ok && string(raw) != "null" {
-		var binds []string
-		if err := json.Unmarshal(raw, &binds); err != nil {
-			return nil, fmt.Errorf("docker: decode HostConfig.Binds: %w", err)
-		}
-		for _, b := range binds {
-			parts := strings.Split(b, ":")
-			dst := parts[0]
-			if len(parts) >= 2 {
-				dst = parts[1]
-			}
-			out[path.Clean(dst)] = true
-		}
-	}
-	if raw, ok := hostCfg["Mounts"]; ok && string(raw) != "null" {
-		var ms []struct {
-			Target string `json:"Target"`
-		}
-		if err := json.Unmarshal(raw, &ms); err != nil {
-			return nil, fmt.Errorf("docker: decode HostConfig.Mounts: %w", err)
-		}
-		for _, m := range ms {
-			out[path.Clean(m.Target)] = true
-		}
+		out = append(out, resolvedVolume{Name: m.Name, Target: path.Clean(m.Destination), RW: m.RW})
 	}
 	return out, nil
 }

@@ -256,8 +256,11 @@ func TestNewCreateConfig_FailsClosed(t *testing.T) {
 		{"bad PortBindings", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"PortBindings":1}`)}, img, "PortBindings"},
 		{"bad ExposedPorts", &ContainerInspect{Config: json.RawMessage(`{"ExposedPorts":1}`), HostConfig: json.RawMessage(`{"PortBindings":{"1/tcp":[]}}`)}, img, "ExposedPorts"},
 		{"bad Mounts", &ContainerInspect{Config: good, Mounts: json.RawMessage(`{}`)}, img, "decode Mounts"},
-		{"bad Binds", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Binds":1}`), Mounts: json.RawMessage(`[]`)}, img, "Binds"},
-		{"bad HostConfig.Mounts", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Mounts":1}`), Mounts: json.RawMessage(`[]`)}, img, "HostConfig.Mounts"},
+		{"bad Binds", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Binds":1}`), Mounts: json.RawMessage(`[{"Type":"volume","Name":"v","Destination":"/v","RW":true}]`)}, img, "Binds"},
+		{"bad HostConfig.Mounts", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Mounts":1}`), Mounts: json.RawMessage(`[{"Type":"volume","Name":"v","Destination":"/v","RW":true}]`)}, img, "HostConfig.Mounts"},
+		{"bad HostConfig.Mounts field", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Mounts":[{"Type":1}]}`), Mounts: json.RawMessage(`[{"Type":"volume","Name":"v","Destination":"/v","RW":true}]`)}, img, "HostConfig.Mounts Type"},
+		{"source-less bind with no volume", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Binds":["/data"]}`), Mounts: json.RawMessage(`[{"Type":"volume","Name":"v","Destination":"/v","RW":true}]`)}, img, "bind at /data has no source"},
+		{"source-less mount with no volume", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Mounts":[{"Type":"volume","Target":"/data"}]}`), Mounts: json.RawMessage(`[{"Type":"volume","Name":"v","Destination":"/v","RW":true}]`)}, img, "volume mount at /data has no source"},
 		{"unnamed volume", &ContainerInspect{Config: good, Mounts: json.RawMessage(`[{"Type":"volume","Destination":"/data"}]`)}, img, "has no name"},
 	}
 	for _, tc := range cases {
@@ -300,5 +303,78 @@ func TestInspectImage_CarriesConfig(t *testing.T) {
 	raw := imageInspect{ID: "sha256:x", Config: json.RawMessage(`{"Env":["A=1"]}`)}
 	if got := raw.normalize(); string(got.Config) != `{"Env":["A=1"]}` {
 		t.Errorf("Config = %s", got.Config)
+	}
+}
+
+// Compose writes `volumes: [/data]` as a HostConfig.Mounts entry with no
+// Source, `--mount type=volume,dst=/data` does the same, and the API accepts
+// a one-part Bind. Each must be pinned to the old container's volume, or the
+// daemon creates a fresh one and the data is stranded (review of U10b).
+func TestNewCreateConfig_FillsSourcelessDeclaredVolumes(t *testing.T) {
+	insp := &ContainerInspect{
+		Config: json.RawMessage(`{}`),
+		HostConfig: json.RawMessage(`{
+			"Binds":["/bare","named:/named:ro"],
+			"Mounts":[
+				{"Type":"volume","Target":"/compose/","VolumeOptions":{}},
+				{"Type":"volume","Source":"","Target":"/explicit-empty","ReadOnly":true},
+				{"Type":"volume","Source":"keep","Target":"/keep"},
+				{"Type":"bind","Source":"/srv","Target":"/srv"},
+				{"Type":"tmpfs","Target":"/run"}
+			]
+		}`),
+		Mounts: json.RawMessage(`[
+			{"Type":"volume","Name":"anon-bare","Destination":"/bare","RW":true},
+			{"Type":"volume","Name":"named","Destination":"/named","RW":false},
+			{"Type":"volume","Name":"anon-compose","Destination":"/compose","RW":true},
+			{"Type":"volume","Name":"anon-explicit","Destination":"/explicit-empty","RW":false},
+			{"Type":"volume","Name":"keep","Destination":"/keep","RW":true},
+			{"Type":"bind","Source":"/srv","Destination":"/srv","RW":true},
+			{"Type":"tmpfs","Destination":"/run"}
+		]`),
+	}
+	_, h := buildCfg(t, insp, `{}`)
+	if got := decode[[]string](t, h["Binds"]); !reflect.DeepEqual(got, []string{"anon-bare:/bare", "named:/named:ro"}) {
+		t.Errorf("Binds = %v", got)
+	}
+	got := decode[[]map[string]any](t, h["Mounts"])
+	if len(got) != 5 {
+		t.Fatalf("Mounts = %v, want the 5 declared entries and nothing appended", got)
+	}
+	wantSrc := []string{"anon-compose", "anon-explicit", "keep", "/srv", ""}
+	for i, m := range got {
+		src, _ := m["Source"].(string)
+		if src != wantSrc[i] {
+			t.Errorf("Mounts[%d].Source = %q, want %q (%v)", i, src, wantSrc[i], m)
+		}
+	}
+	if _, ok := got[0]["VolumeOptions"]; !ok {
+		t.Error("unknown mount fields must be preserved")
+	}
+	if got[1]["ReadOnly"] != true {
+		t.Error("ReadOnly on a declared mount must be preserved")
+	}
+}
+
+func TestNewCreateConfig_ExplicitEmptyEntrypointKept(t *testing.T) {
+	insp := &ContainerInspect{Config: json.RawMessage(`{"Entrypoint":[],"Cmd":["x"]}`)}
+	c, _ := buildCfg(t, insp, `{"Cmd":["x"]}`)
+	if string(c["Entrypoint"]) != "[]" {
+		t.Errorf("Entrypoint = %s, want explicit []", c["Entrypoint"])
+	}
+	if _, ok := c["Cmd"]; !ok {
+		t.Error("Cmd dropped although Entrypoint is user-set")
+	}
+}
+
+func TestNewCreateConfig_ArgsEscapedFollowsCmd(t *testing.T) {
+	img := `{"Cmd":["x"],"ArgsEscaped":true}`
+	c, _ := buildCfg(t, &ContainerInspect{Config: json.RawMessage(`{"Cmd":["x"],"ArgsEscaped":true}`)}, img)
+	if _, ok := c["ArgsEscaped"]; ok {
+		t.Error("ArgsEscaped kept although Cmd was inherited")
+	}
+	c, _ = buildCfg(t, &ContainerInspect{Config: json.RawMessage(`{"Cmd":["y"],"ArgsEscaped":true}`)}, img)
+	if _, ok := c["ArgsEscaped"]; !ok {
+		t.Error("ArgsEscaped dropped although Cmd is user-set")
 	}
 }
