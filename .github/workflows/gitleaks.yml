@@ -1,39 +1,74 @@
 name: gitleaks
 
+# push is limited to main: a PR branch push already gets the pull_request
+# run, and running both doubled every secret scan on PR branches.
 on:
   push:
+    branches: [main]
   pull_request:
+  schedule:
+    - cron: "41 4 * * 1"  # weekly all-refs sweep
   workflow_dispatch:
 
-permissions:
-  contents: read
+permissions: {}
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   gitleaks:
     name: secret scan
     runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
     steps:
       - name: Checkout (full history)
-        uses: actions/checkout@v4
+        uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Install gitleaks (pinned)
         run: |
           set -euo pipefail
           VERSION=8.30.1
+          SHA256=551f6fc83ea457d62a0d98237cbad105af8d557003051f41f3e7ca7b3f2470eb
           curl -sSfL "https://github.com/gitleaks/gitleaks/releases/download/v${VERSION}/gitleaks_${VERSION}_linux_x64.tar.gz" -o gitleaks.tar.gz
+          echo "${SHA256}  gitleaks.tar.gz" | sha256sum -c -
           tar -xzf gitleaks.tar.gz gitleaks
           sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
           gitleaks version
 
-      - name: Scan full history
+      - name: Scan full history of the ref under test
         # --redact keeps secret VALUES out of CI logs; --exit-code 1 fails the build on any finding.
-        run: gitleaks detect --source . --redact --verbose --exit-code 1 --report-format sarif --report-path gitleaks.sarif
+        # On push/PR the scan covers every commit reachable from the commit
+        # under test (the PR merge commit, or the main commit), not other
+        # fetched branches: gitleaks' default is `git log --all`, so one
+        # unrelated branch with a finding turned main and every PR red.
+        # Full reachable history (not gitleaks-action's base..head range)
+        # re-checks main's history with the current rules on every run.
+        #   --text                 a PR's .gitattributes `-diff` or binary
+        #                          content cannot hide a secret from git log
+        #   --diff-merges=remerge  secrets added while resolving a merge
+        #                          ("evil merge") are scanned too
+        # The weekly schedule keeps the old all-refs sweep, so a secret on a
+        # branch that never opens a PR still raises an alert.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            scope="--text --diff-merges=remerge --all"
+          else
+            scope="--text --diff-merges=remerge HEAD"
+          fi
+          gitleaks detect --source . --log-opts="$scope" --redact --verbose --exit-code 1 --report-format sarif --report-path gitleaks.sarif
 
       - name: Upload SARIF report
         if: always()
-        uses: actions/upload-artifact@v4
+        uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4.6.2
         with:
           name: gitleaks-sarif
           path: gitleaks.sarif

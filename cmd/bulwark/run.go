@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -115,10 +116,19 @@ Flags:`)
 		return errors.New("run: unexpected positional arguments")
 	}
 
+	if err := checkHealthTimeoutFlag(*healthTimeout); err != nil {
+		return fmt.Errorf("run: %w", err)
+	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: levelFor(*verbose)}))
 
 	// --- Config + classifier --------------------------------------------
 	var loaded *config.Config
+	// Raw flag state, captured unconditionally: ReloadConfig must resolve the
+	// schedule with the same inputs as startup, with or without --config.
+	schedFlags := scheduleFlags{
+		cronSet: flagPassed(fs, "cron"), intervalSet: flagPassed(fs, "scan-interval"),
+		cron: *scanCron, interval: *scanInterval,
+	}
 	cfg := classifier.DefaultConfig()
 	if *configPath != "" {
 		c, err := config.Load(*configPath)
@@ -127,6 +137,9 @@ Flags:`)
 		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
+		// logging.level / logging.format take effect now that the config is
+		// parsed; -v still forces debug.
+		logger = newLogger(stderr, loaded, *verbose)
 		if !flagPassed(fs, "listen") && loaded.API.Listen != "" {
 			*listen = loaded.API.Listen
 		}
@@ -136,15 +149,10 @@ Flags:`)
 		if !flagPassed(fs, "diun-token") && loaded.API.DIUN.Token != "" {
 			*diunToken = loaded.API.DIUN.Token
 		}
-		if !flagPassed(fs, "scan-interval") && loaded.Schedule.ScanInterval != "" {
-			if d, err := time.ParseDuration(loaded.Schedule.ScanInterval); err == nil {
-				*scanInterval = d
-			} else {
-				logger.Warn("run: ignoring invalid schedule.scan_interval", "value", loaded.Schedule.ScanInterval, "err", err)
+		if !flagPassed(fs, "dedup-ttl") && loaded.API.DIUN.DedupTTL != "" {
+			if d, err := time.ParseDuration(loaded.API.DIUN.DedupTTL); err == nil {
+				*dedupTTL = d
 			}
-		}
-		if !flagPassed(fs, "cron") && loaded.Schedule.Check != "" {
-			*scanCron = loaded.Schedule.Check
 		}
 	}
 
@@ -215,8 +223,16 @@ Flags:`)
 			logger.Warn("run: configstore unavailable — UI-driven notifier config disabled", "err", err)
 		} else {
 			configStore = cs
+			// The dashboard's logging override lives in the configstore, which
+			// only opens now; rebuild the logger from the merged config so it
+			// applies (later changes still need a restart).
+			logger = newLoggerWithOverrides(stderr, loaded, cs, *verbose)
 		}
 	}
+	// Resolve the startup schedule from the file config merged with the
+	// dashboard override (same as the logger above), so a restart applies the
+	// dashboard schedule.check and the "needs a restart" warning is true.
+	*scanCron, *scanInterval = resolveStartupSchedule(loaded, configStore, schedFlags)
 	notifierRegistry, err := notifier.NewRegistry(notifiers, configStore, logger, 30*time.Second)
 	if err != nil {
 		return fmt.Errorf("run: build notifier registry: %w", err)
@@ -272,13 +288,13 @@ Flags:`)
 		logger.Warn("run: load mount table failed; auto-snapshot disabled", "err", mtErr)
 	}
 
-	if err := enforceSnapshotApply(*apply, loaded); err != nil {
-		return fmt.Errorf("run: %w", err)
+	snapBackend, snapErr := enforceSnapshotApply(*apply, loaded, configStore, logger)
+	if snapErr != nil {
+		return fmt.Errorf("run: %w", snapErr)
 	}
 	var upd *updater.Updater
 	if *apply {
 		if dc, ok := dockerClient.(*docker.Client); ok {
-			snapBackend := buildSnapshotBackend(loaded, configStore, logger)
 			upd = &updater.Updater{
 				Docker:        dc,
 				Snapshots:     snapBackend,
@@ -287,6 +303,11 @@ Flags:`)
 				HealthTimeout: *healthTimeout,
 				MountTable:    mountTable,
 			}
+			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
+			if err != nil {
+				return fmt.Errorf("run: health settings: %w", err)
+			}
+			hs.applyTo(upd)
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {
@@ -352,19 +373,21 @@ Flags:`)
 			effective = loaded.WithUISettings(configStore.Settings().ToUISettings())
 			effectiveClassifier = effective.ClassifierConfig()
 		}
-		// Health override: push the merged Health.Timeout onto the
+		// Health settings: push the merged health.* values onto the
 		// long-lived Updater. Scans run sequentially in a single
 		// goroutine, so this write is race-free in practice; the
-		// updater reads HealthTimeout fresh in its waitForHealthy
-		// helper.
-		if upd != nil && effective != nil && effective.Health.Timeout != "" {
-			if d, err := time.ParseDuration(effective.Health.Timeout); err == nil {
-				upd.HealthTimeout = d
+		// updater reads these fresh in its waitForHealthy helper.
+		// Precedence for the timeout: explicit --health-timeout > dashboard
+		// (UI) override > config file > built-in default.
+		if upd != nil && effective != nil {
+			if hs, err := resolveHealth(effective, *healthTimeout, flagPassed(fs, "health-timeout")); err != nil {
+				logger.Warn("run: ignoring invalid health settings", "err", err)
 			} else {
-				logger.Warn("run: ignoring invalid health.timeout override", "value", effective.Health.Timeout, "err", err)
+				hs.applyTo(upd)
 			}
 		}
 		scn := &scanner.Scanner{
+			Logger:       logger,
 			Docker:       dockerClient,
 			Registry:     regClient,
 			Notes:        notesFetcher,
@@ -504,6 +527,10 @@ Flags:`)
 	// without docker doesn't build a scheduler, so the variable stays
 	// nil and reload is silently a no-op for the schedule section.
 	var schedulerSetCron func(*scheduler.CronSchedule)
+	// activeSched is the schedule the scheduler was started with; ReloadConfig
+	// (called concurrently from HTTP handlers) mutates it under schedMu.
+	var activeSched activeSchedule
+	var schedMu sync.Mutex
 
 	// Cache one host-detection pass for the daemon's lifetime. Probes
 	// are cheap but deterministic across the run is nicer for the
@@ -535,24 +562,14 @@ Flags:`)
 		// scanJob already re-reads the configstore per cycle, so
 		// classification changes propagate automatically; the only
 		// subsystem that needs a kick is the cron scheduler.
+		PinnedSettings: pinnedSettings(schedFlags, flagPassed(fs, "health-timeout"), flagPassed(fs, "v")),
 		ReloadConfig: func() {
 			if schedulerSetCron == nil || configStore == nil {
 				return
 			}
-			settings := configStore.Settings()
-			effective := loaded.WithUISettings(settings.ToUISettings())
-			expr := effective.Schedule.Check
-			if expr == "" {
-				schedulerSetCron(nil)
-				return
-			}
-			parsed, err := scheduler.ParseCron(expr)
-			if err != nil {
-				logger.Warn("run: ignoring invalid schedule.check override", "expr", expr, "err", err)
-				return
-			}
-			schedulerSetCron(parsed)
-			logger.Info("run: scheduler cron hot-reloaded", "expr", expr)
+			reloadSchedule(&schedMu, func() *config.Config {
+				return loaded.WithUISettings(configStore.Settings().ToUISettings())
+			}, schedFlags, &activeSched, schedulerSetCron, logger)
 		},
 	}
 	srv := api.NewServer(*listen, diun, state, api.DefaultRateLimiter(), metrics, logger)
@@ -598,6 +615,7 @@ Flags:`)
 		cronSchedule = parsed
 	}
 
+	activeSched = activeSchedule{cron: *scanCron, interval: *scanInterval}
 	scheduleDescr := scanInterval.String()
 	if cronSchedule != nil {
 		scheduleDescr = "cron " + cronSchedule.String()
@@ -666,6 +684,13 @@ Flags:`)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		if loaded != nil && !loaded.API.Enabled {
+			// api.enabled=false: scan loop only, no HTTP API / dashboard.
+			logger.Warn("run: api.enabled=false; HTTP API and dashboard are not served")
+			<-ctx.Done()
+			serverErrCh <- nil
+			return
+		}
 		serverErrCh <- srv.Run(ctx, 30*time.Second)
 	}()
 
@@ -701,4 +726,206 @@ func summarize(results []scanner.Result) (pending, breaking, review, safe int) {
 		}
 	}
 	return
+}
+
+// newLogger builds the daemon logger from logging.level / logging.format.
+// An explicit -v forces debug regardless of the configured level. A nil cfg
+// (no --config) yields the classic text/info logger.
+func newLogger(w io.Writer, cfg *config.Config, verbose bool) *slog.Logger {
+	level := slog.LevelInfo
+	format := config.LogFormatText
+	if cfg != nil {
+		switch strings.ToLower(strings.TrimSpace(cfg.Logging.Level)) {
+		case "debug":
+			level = slog.LevelDebug
+		case "warn", "warning":
+			level = slog.LevelWarn
+		case "error":
+			level = slog.LevelError
+		}
+		if f := strings.ToLower(strings.TrimSpace(cfg.Logging.Format)); f != "" {
+			format = f
+		}
+	}
+	if verbose {
+		level = slog.LevelDebug
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	if format == config.LogFormatJSON {
+		return slog.New(slog.NewJSONHandler(w, opts))
+	}
+	return slog.New(slog.NewTextHandler(w, opts))
+}
+
+// newLoggerWithOverrides builds the daemon logger from the file config merged
+// with the dashboard (configstore) logging override.
+func newLoggerWithOverrides(w io.Writer, loaded *config.Config, cs *configstore.Store, verbose bool) *slog.Logger {
+	base := loaded
+	if base == nil {
+		base = config.Defaults()
+	}
+	if cs != nil {
+		base = base.WithUISettings(cs.Settings().ToUISettings())
+	}
+	return newLogger(w, base, verbose)
+}
+
+// resolveSchedule applies the schedule precedence: an explicitly passed flag
+// beats the config file, and the config file beats the built-in default.
+// --cron wins over everything; an explicit --scan-interval also suppresses a
+// config schedule.check (the operator asked for an interval on the CLI).
+// Config.Validate guarantees schedule.check and schedule.scan_interval are not
+// both set, and the config schema has no built-in cron default, so a config
+// default can no longer shadow an explicit scan_interval.
+func resolveSchedule(cfg *config.Config, cronFlagSet, intervalFlagSet bool, cron string, interval time.Duration) (string, time.Duration) {
+	if cfg == nil {
+		return cron, interval
+	}
+	if !intervalFlagSet && cfg.Schedule.ScanInterval != "" {
+		if d, err := time.ParseDuration(cfg.Schedule.ScanInterval); err == nil {
+			interval = d
+		}
+	}
+	if !cronFlagSet && !intervalFlagSet && cfg.Schedule.Check != "" {
+		cron = cfg.Schedule.Check
+	}
+	return cron, interval
+}
+
+// resolveStartupSchedule resolves the schedule the daemon starts with from the
+// raw flag state, the file config and the dashboard (configstore) override.
+func resolveStartupSchedule(loaded *config.Config, cs *configstore.Store, f scheduleFlags) (string, time.Duration) {
+	if loaded == nil {
+		return f.cron, f.interval
+	}
+	if cs != nil {
+		loaded = loaded.WithUISettings(cs.Settings().ToUISettings())
+	}
+	return resolveSchedule(loaded, f.cronSet, f.intervalSet, f.cron, f.interval)
+}
+
+// scheduleFlags is the command-line schedule state captured at startup, so a
+// config reload resolves precedence with the same inputs as startup.
+type scheduleFlags struct {
+	cronSet, intervalSet bool
+	cron                 string
+	interval             time.Duration
+}
+
+// activeSchedule is the schedule the running scheduler was started with.
+type activeSchedule struct {
+	cron     string
+	interval time.Duration
+}
+
+// reloadSchedule applies a dashboard/config change to the running scheduler.
+// The schedule goes through resolveSchedule with the startup flag bits, and is
+// only touched when the resolved result differs from what is running. The
+// scheduler can swap one cron expression for another at runtime but cannot
+// switch between cron and interval mode (SetCron(nil) stops the loop), so such
+// a change is refused with a warning and the startup schedule is kept.
+//
+// mu is held across read-settings -> resolve -> SetCron so concurrent reloads
+// (net/http handlers) neither race on active nor apply a stale snapshot last.
+func reloadSchedule(mu *sync.Mutex, effective func() *config.Config, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
+	mu.Lock()
+	defer mu.Unlock()
+	eff := effective()
+	cron, interval := resolveSchedule(eff, f.cronSet, f.intervalSet, f.cron, f.interval)
+	if cron == active.cron && (cron != "" || interval == active.interval) {
+		return
+	}
+	if active.cron == "" || cron == "" {
+		logger.Warn("run: schedule change needs a restart (the running scheduler cannot switch between cron and interval mode); keeping the startup schedule",
+			"running_cron", active.cron, "running_interval", active.interval.String(),
+			"requested_cron", cron, "requested_interval", interval.String())
+		return
+	}
+	parsed, err := scheduler.ParseCron(cron)
+	if err != nil {
+		logger.Warn("run: ignoring invalid schedule.check override", "expr", cron, "err", err)
+		return
+	}
+	setCron(parsed)
+	active.cron = cron
+	logger.Info("run: scheduler cron hot-reloaded", "expr", cron)
+}
+
+// healthResolved is the effective health configuration for one scan cycle.
+type healthResolved struct {
+	config.HealthSettings
+}
+
+// applyTo copies the resolved values onto the updater. Zero values keep the
+// updater's built-in defaults.
+func (h healthResolved) applyTo(u *updater.Updater) {
+	if h.Timeout > 0 {
+		u.HealthTimeout = h.Timeout
+	}
+	if h.Interval > 0 {
+		u.HealthInterval = h.Interval
+	}
+	if h.GracePeriod > 0 {
+		u.StartupGrace = h.GracePeriod
+	}
+	if h.Threshold > 0 {
+		u.HealthThreshold = h.Threshold
+	}
+}
+
+// resolveHealth merges health settings. effective is the file config with any
+// dashboard override already applied. For the timeout the order is:
+// explicit --health-timeout (flagSet) > dashboard override > config file (or
+// its default) > the flag's default. The config default equals the flag
+// default, so a config without health.timeout never overrides a flag.
+func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet bool) (healthResolved, error) {
+	out := healthResolved{HealthSettings: config.HealthSettings{Timeout: flagTimeout}}
+	if effective == nil {
+		return out, config.CheckHealthCombination(out.HealthSettings)
+	}
+	hs, err := effective.HealthSettings()
+	if err != nil {
+		return out, err
+	}
+	timeout := flagTimeout
+	if hs.Timeout > 0 && !flagSet {
+		timeout = hs.Timeout
+	}
+	hs.Timeout = timeout
+	// Cross-check the FINAL values: the flag, the file and the dashboard are
+	// each validated alone, but only the merged result is what runs.
+	if err := config.CheckHealthCombination(hs); err != nil {
+		return out, err
+	}
+	out.HealthSettings = hs
+	return out, nil
+}
+
+// checkHealthTimeoutFlag bounds --health-timeout like health.timeout and
+// bulwark.health.timeout, so an unbounded flag cannot stall the scan loop.
+func checkHealthTimeoutFlag(d time.Duration) error {
+	if d < config.MinHealthTimeout || d > config.MaxHealthTimeout {
+		return fmt.Errorf("--health-timeout %s must be between %s and %s", d, config.MinHealthTimeout, config.MaxHealthTimeout)
+	}
+	return nil
+}
+
+// pinnedSettings lists the dashboard-editable settings an explicit CLI flag
+// overrides, so the API can warn that a dashboard edit has no effect while the
+// flag is present. Flags beat the dashboard, which beats the config file.
+func pinnedSettings(f scheduleFlags, healthTimeoutSet, verboseSet bool) []api.PinnedSetting {
+	var out []api.PinnedSetting
+	switch {
+	case f.cronSet:
+		out = append(out, api.PinnedSetting{Field: "schedule.check", Flag: "--cron"})
+	case f.intervalSet:
+		out = append(out, api.PinnedSetting{Field: "schedule.check", Flag: "--scan-interval"})
+	}
+	if healthTimeoutSet {
+		out = append(out, api.PinnedSetting{Field: "health.timeout", Flag: "--health-timeout"})
+	}
+	if verboseSet {
+		out = append(out, api.PinnedSetting{Field: "logging.level", Flag: "-v"})
+	}
+	return out
 }

@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"sort"
 	"strings"
@@ -57,6 +58,10 @@ type Scanner struct {
 	// vulnerabilities and attaches a *types.SecurityAssessment. Optional.
 	CVE          cve.Source
 	CVEThreshold cve.Severity // minimum closed-CVE severity counted toward urgency
+
+	// Logger receives one Warn per container per scan for unusable bulwark.*
+	// labels. Optional; defaults to slog.Default().
+	Logger *slog.Logger
 }
 
 // Result is the per-container outcome of a scan.
@@ -69,7 +74,16 @@ type Result struct {
 	RegistryDigest string // digest the registry currently advertises for the same tag
 	Assessment     *types.RiskAssessment
 	NotesSource    string // human-readable source attribution, e.g. "github.com/owner/repo"
-	Err            error  // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// LabelProblems lists bulwark.* labels on the container that cannot be
+	// honoured. The container is still scanned and notified about, but it is
+	// held: never auto-applied until the labels are fixed.
+	LabelProblems []string
+	// ImageBakedLabels lists the bulwark.* label keys the running image baked
+	// in. They have already been removed from Container.Labels; the apply
+	// pipeline also removes them from the recreated container so they are not
+	// carried forward as explicit labels onto the next image.
+	ImageBakedLabels []string
+	Err              error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -125,21 +139,79 @@ func (s *Scanner) Scan(ctx context.Context, all bool) ([]Result, error) {
 	return results, nil
 }
 
+func (s *Scanner) logger() *slog.Logger {
+	if s.Logger != nil {
+		return s.Logger
+	}
+	return slog.Default()
+}
+
 // scanOne is the per-container pipeline. Pre-network filtering happens first
 // so excluded containers don't burn network budget.
 func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
-	r := Result{Container: c}
+	// Label trust boundary: inspect the running image first so bulwark.*
+	// labels its publisher baked in are dropped before anything reads them.
+	// Every downstream consumer (opt-out, risk, hooks, snapshot, the verify
+	// gate's break-glass) reads r.Container.Labels, so they only ever see
+	// operator-set values.
+	var insp *docker.ImageInspect
+	if c.ImageID != "" {
+		if got, err := s.Docker.InspectImage(ctx, c.ImageID); err == nil {
+			insp = got
+		}
+	}
+	var labelSourceProblems, imageBaked []string
+	if insp != nil {
+		src := docker.OperatorLabels(c.Labels, insp.Labels)
+		c.Labels = src.Labels
+		imageBaked = src.Removed
+		labelSourceProblems = src.Problems
+		if len(src.Removed) > 0 {
+			s.logger().Warn("scan: ignoring bulwark label(s) baked into the image; only the operator may set them",
+				"container", c.Name, "labels", strings.Join(src.Removed, ","))
+		}
+	} else if gated := docker.GatedLabels(c.Labels); len(gated) > 0 {
+		// Fail closed: without the image's labels we cannot tell an
+		// operator-set label from a publisher-baked one, so the container is
+		// held from apply (never trusted) until the image can be inspected.
+		labelSourceProblems = append(labelSourceProblems, fmt.Sprintf(
+			"cannot verify that %s were set by the operator (running image could not be inspected)",
+			strings.Join(gated, ", ")))
+		// An unverifiable opt-out must hold, not hide: drop it so the
+		// container is still scanned and notified about.
+		if _, ok := c.Labels["bulwark.enable"]; ok {
+			kept := make(map[string]string, len(c.Labels))
+			for k, v := range c.Labels {
+				if k != "bulwark.enable" {
+					kept[k] = v
+				}
+			}
+			c.Labels = kept
+		}
+	}
+	r := Result{Container: c, ImageBakedLabels: imageBaked}
 
 	overrides := docker.ParseLabels(c.Labels)
+	overrides.Problems = append(overrides.Problems, labelSourceProblems...)
 	if !overrides.Enabled {
 		r.Skipped = true
 		r.SkipReason = "bulwark.enable=false on container"
 		return r
 	}
+	// Fail closed on the apply side only: a bulwark.* label we cannot honour
+	// (typo, not implemented yet, or bad value) holds the container (never
+	// auto-applied, risk forced to at least REVIEW) but scanning continues so
+	// update and security notifications still fire.
+	r.LabelProblems = overrides.Problems
 	if reason := s.matchExclusion(c); reason != "" {
+		// Excluded containers never warn: nothing will be applied to them.
 		r.Skipped = true
 		r.SkipReason = reason
 		return r
+	}
+	if len(overrides.Problems) > 0 {
+		s.logger().Warn("scan: unusable bulwark label(s); container held from auto-apply until fixed",
+			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
 	}
 
 	ref, err := registry.Parse(c.Image)
@@ -161,11 +233,8 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	//   2. The container's local ImageID as a fallback. Not the registry digest,
 	//      but lets us at least detect a *change* relative to a freshly-resolved
 	//      registry digest if RepoDigests is missing.
-	if c.ImageID != "" {
-		insp, err := s.Docker.InspectImage(ctx, c.ImageID)
-		if err == nil && insp != nil {
-			r.LocalDigest = insp.DigestFor(ref.FullName())
-		}
+	if insp != nil {
+		r.LocalDigest = insp.DigestFor(ref.FullName())
 	}
 
 	regDigest, err := s.Registry.Resolve(ctx, ref)
@@ -231,6 +300,13 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 				assessment.Security = &sa
 			}
 		}
+	}
+	if len(overrides.Problems) > 0 {
+		if assessment.Level < types.RiskReview {
+			assessment.Level = types.RiskReview
+		}
+		assessment.Rationale = "HELD from auto-apply, fix container labels: " +
+			strings.Join(overrides.Problems, "; ") + ". (" + assessment.Rationale + ")"
 	}
 	r.Assessment = assessment
 	return r

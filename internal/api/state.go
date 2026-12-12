@@ -99,6 +99,11 @@ type StateHandler struct {
 	// most subsystems read configstore at use-time anyway.
 	ReloadConfig func()
 
+	// PinnedSettings lists dashboard-editable settings that an explicit CLI
+	// flag overrides (flag > dashboard > config file > default). GET settings
+	// exposes them and a PATCH touching one returns a warning. nil means none.
+	PinnedSettings []PinnedSetting
+
 	// HostDetection, when set, overrides the live host probe with a
 	// fixture. nil means GET /api/v1/host runs detect.Detect() against
 	// the real filesystem at request time. Set in tests + when the
@@ -855,11 +860,11 @@ func (h *StateHandler) postSession(w http.ResponseWriter, r *http.Request) {
 // callers presenting an expired cookie alike succeed — logout buttons
 // must keep working when the session has timed out so the user can
 // re-authenticate cleanly.
-func (h *StateHandler) deleteSession(w http.ResponseWriter, _ *http.Request) {
+func (h *StateHandler) deleteSession(w http.ResponseWriter, r *http.Request) {
 	if h.Sessions == nil {
 		writeJSON(w, http.StatusNotFound, errEnvelope(ErrSessionsDisabled))
 		return
 	}
-	http.SetCookie(w, ClearCookie())
+	http.SetCookie(w, ClearCookie(isSecureRequest(r)))
 	w.WriteHeader(http.StatusNoContent)
 }

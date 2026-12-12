@@ -81,6 +81,11 @@ type Updater struct {
 	// container to become healthy. Zero means use the default (60s).
 	HealthTimeout time.Duration
 
+	// HealthThreshold is the number of consecutive healthy polls required
+	// before the new container is declared up (health.threshold). Zero or
+	// one means the first healthy report is enough.
+	HealthThreshold int
+
 	// HealthInterval is the polling cadence for health checks. Defaults
 	// to 2 seconds.
 	HealthInterval time.Duration
@@ -235,6 +240,17 @@ type ApplyOptions struct {
 	// honored consistently with the deploy-time gate. nil == no labels, so no
 	// override is reachable.
 	Labels map[string]string
+
+	// DropLabels are label keys removed from the recreated container's
+	// config: the bulwark.* labels the old image baked in (scanner
+	// Result.ImageBakedLabels). Without this, Docker's merged inspect Config
+	// would carry them forward as explicit labels that no longer match the
+	// new image and so would look operator-set on the next scan.
+	DropLabels []string
+
+	// HealthTimeout, when positive, replaces Updater.HealthTimeout for this
+	// apply only (the bulwark.health.timeout label).
+	HealthTimeout time.Duration
 }
 
 // ApplyWithOptions runs the full update pipeline with the specified options.
@@ -250,6 +266,14 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		hookRunner = hooks.ExecRunner{}
 	}
 	res := Result{NewImage: targetImage, Outcome: OutcomeFailed}
+
+	// A per-container bulwark.health.timeout that cannot succeed under the
+	// daemon's health interval/threshold/grace would guarantee a rollback
+	// after the pull and recreate. Refuse up front, before any side effect.
+	if err := u.checkHealthTimeoutOverride(opts.HealthTimeout); err != nil {
+		res.Err = err
+		return res
+	}
 
 	// --- 2. Inspect first (we need OldImage for the pre-update hook) ------
 	insp, err := u.Docker.InspectContainer(ctx, containerID)
@@ -404,6 +428,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 
 	// --- 5. Create the new container ---------------------------------------
 	createCfg, err := docker.NewCreateConfigFromInspect(insp, targetImage)
+	if err == nil {
+		createCfg, err = docker.WithoutLabels(createCfg, opts.DropLabels)
+	}
 	if err != nil {
 		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
 		finishRollback(&res, fmt.Errorf("build create config: %w", err), rbErr)
@@ -431,7 +458,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// per-container value is read from the inspect we already did in
 	// step 2, so there's no extra Docker round-trip.
 	graceOverride, _ := insp.HealthcheckStartPeriod()
-	healthy, finalStatus, healthErr := u.waitForHealthy(ctx, newID, graceOverride)
+	healthy, finalStatus, healthErr := u.waitForHealthyWithTimeout(ctx, newID, graceOverride, opts.HealthTimeout)
 	res.HealthStatus = finalStatus
 	if !healthy {
 		cause := fmt.Errorf("health check failed: status=%s", finalStatus)
@@ -803,11 +830,48 @@ func (e rollbackErrors) Unwrap() []error { return e }
 // period elapses. This is weaker than a real health check but matches
 // what most homelab containers actually configure.
 func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride time.Duration) (bool, docker.HealthStatus, error) {
+	return u.waitForHealthyWithTimeout(ctx, id, graceOverride, 0)
+}
+
+// checkHealthTimeoutOverride validates a per-apply timeout (the label) against
+// the updater's effective polling settings; 0 (no override) is always fine.
+func (u *Updater) checkHealthTimeoutOverride(timeout time.Duration) error {
+	if timeout <= 0 {
+		return nil
+	}
+	interval := u.HealthInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	threshold := u.HealthThreshold
+	if threshold <= 0 {
+		threshold = 1
+	}
+	grace := u.StartupGrace
+	if grace <= 0 {
+		grace = 5 * time.Second
+	}
+	if need := time.Duration(threshold) * interval; timeout <= need {
+		return fmt.Errorf("bulwark.health.timeout %s is not longer than health.threshold (%d) * health.interval (%s) = %s; refusing to update (it would always roll back)", timeout, threshold, interval, need)
+	}
+	if timeout <= grace {
+		return fmt.Errorf("bulwark.health.timeout %s is not longer than the startup grace %s; refusing to update (it would always roll back)", timeout, grace)
+	}
+	return nil
+}
+
+// waitForHealthyWithTimeout is waitForHealthy with an optional per-apply
+// timeout (from the bulwark.health.timeout label) that wins over the
+// daemon-wide u.HealthTimeout when positive.
+func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, graceOverride, timeoutOverride time.Duration) (bool, docker.HealthStatus, error) {
 	now := u.Now
 	if now == nil {
 		now = time.Now
 	}
 	timeout := u.HealthTimeout
+	if timeoutOverride > 0 {
+		timeout = timeoutOverride
+	}
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
@@ -837,6 +901,7 @@ func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride t
 	deadline := now().Add(timeout)
 	graceUntil := now().Add(grace)
 	var lastStatus docker.HealthStatus
+	healthyRun := 0 // consecutive healthy polls (health.threshold)
 
 	for {
 		select {
@@ -854,9 +919,15 @@ func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride t
 		}
 		lastStatus = insp.Health
 
+		if insp.Health != docker.HealthHealthy {
+			healthyRun = 0
+		}
 		switch insp.Health {
 		case docker.HealthHealthy:
-			return true, insp.Health, nil
+			healthyRun++
+			if healthyRun >= u.HealthThreshold {
+				return true, insp.Health, nil
+			}
 		case docker.HealthUnhealthy:
 			return false, insp.Health, nil
 		case docker.HealthNone:

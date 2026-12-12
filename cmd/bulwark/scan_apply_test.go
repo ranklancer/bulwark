@@ -44,6 +44,9 @@ type stubUpdaterDocker struct {
 	// dependency-first ordering.
 	pullMu    sync.Mutex
 	pullOrder []string
+
+	// lastCreate is the config passed to the most recent CreateContainer.
+	lastCreate docker.CreateContainerConfig
 }
 
 func (s *stubUpdaterDocker) PullImage(_ context.Context, ref string) error {
@@ -83,8 +86,9 @@ func (s *stubUpdaterDocker) RenameContainer(_ context.Context, id, newName strin
 	}
 	return nil
 }
-func (s *stubUpdaterDocker) CreateContainer(_ context.Context, name string, _ docker.CreateContainerConfig) (string, error) {
+func (s *stubUpdaterDocker) CreateContainer(_ context.Context, name string, cfg docker.CreateContainerConfig) (string, error) {
 	atomic.AddInt32(&s.creates, 1)
+	s.lastCreate = cfg
 	id := "new-" + name
 	s.containers[id] = &docker.ContainerInspect{
 		ID:      id,
@@ -150,7 +154,7 @@ func TestScanApply_SafeUpdate_AppliesAndAdjustsAction(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	)
 	if err != nil {
@@ -208,7 +212,7 @@ func TestScanApply_BreakingDoesNotApply(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	); err != nil {
 		t.Fatal(err)
@@ -249,7 +253,7 @@ func TestScanApply_ReviewWithoutApprovalDoesNotApply(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	); err != nil {
 		t.Fatal(err)
@@ -319,7 +323,7 @@ func TestScanApply_ReviewWithApprovalApplies(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	); err != nil {
 		t.Fatalf("scan: %v\nstderr: %s", err, stderr.String())
@@ -364,7 +368,7 @@ func TestScanApply_DryRunRecordsNoMutation(t *testing.T) {
 
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply", "--dry-run"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply", "--dry-run"),
 		&stdout, &stderr, deps,
 	); err != nil {
 		t.Fatalf("scan: %v", err)
@@ -446,7 +450,7 @@ func TestScanApply_HealthFailureRollsBack(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	); err != nil {
 		t.Fatalf("scan: %v\nstderr: %s", err, stderr.String())
@@ -561,7 +565,7 @@ func TestScanApply_ComposeStack_AppliesDepsBeforeDependents(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	); err != nil {
 		t.Fatalf("scan: %v\nstderr: %s", err, stderr.String())
@@ -608,7 +612,7 @@ func TestScanApply_ComposeStack_StopsOnFailure_PeerStackSkipped(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	); err != nil {
 		t.Fatalf("scan: %v\nstderr: %s", err, stderr.String())
@@ -761,7 +765,7 @@ func TestScanApply_ComposeStack_FailureDoesNotBlockOtherStacks(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	if err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	); err != nil {
 		t.Fatalf("scan: %v\nstderr: %s", err, stderr.String())

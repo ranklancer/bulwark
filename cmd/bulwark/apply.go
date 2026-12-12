@@ -7,6 +7,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
@@ -152,21 +153,52 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			override = overrides(r.Container.Name)
 		}
 		plan := configstore.ComputeEffectiveSnapshot(r.Container.Labels, override)
-		switch {
-		case plan.Dataset != "":
-			opts.SnapshotTarget = plan.Dataset
-			opts.SnapshotLabel = r.Container.Name
-		case plan.Auto:
-			opts.SnapshotAutoInfer = true
+		if plan.Dataset != "" {
+			// Last check before the target reaches zfs/btrfs/restic as an
+			// argument: the label parser and the configstore both validate,
+			// but a value stored before that validation existed must not
+			// slip through (argument injection, e.g. a leading "-").
+			if err := types.ValidateSnapshotTarget(plan.Dataset); err != nil {
+				detail := "snapshot target refused (" + plan.Reason + "): " + err.Error()
+				logger.Error("apply: refused", "container", r.Container.Name, "reason", detail)
+				st.Audit(store.AuditEvent{Action: store.ActionAppliedFailed, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
+				bus.Publish(api.Event{Type: api.EventApplyFailed, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
+				out[r.Container.Name] = applyOutcome{Err: fmt.Errorf("%s", detail), OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+				if project != "" {
+					failedStacks[project] = r.Container.Name
+				}
+				continue
+			}
+		}
+		// A container that asks for a snapshot is never applied without one:
+		// resolve the target (explicit or inferred) or hold for review.
+		target, hold := resolveSnapshotTarget(ctx, plan, u, r.Container.ID)
+		if hold != "" {
+			detail := "snapshot hold: " + hold
+			logger.Warn("apply: held, snapshot wanted but no target", "container", r.Container.Name, "image", r.Container.Image, "reason", hold)
+			st.Audit(store.AuditEvent{Action: store.ActionApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
+			bus.Publish(api.Event{Type: api.EventApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
+			out[r.Container.Name] = applyOutcome{Blocked: true, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+			continue
+		}
+		if target != "" {
+			opts.SnapshotTarget = target
 			opts.SnapshotLabel = r.Container.Name
 		}
-		// Pre/post/rollback hook paths from the container's labels.
-		// Empty paths disable the corresponding hook.
+		// Pre/post/rollback hook paths from the container's labels. These
+		// are operator-set only: the scanner drops bulwark.* labels baked
+		// into the image (docker.OperatorLabels), and the hook runner refuses
+		// any path outside hooks_root. Empty paths disable the hook.
 		opts.PreUpdateHook = r.Container.Labels["bulwark.hook.pre-update"]
 		opts.PostUpdateHook = r.Container.Labels["bulwark.hook.post-update"]
 		opts.RollbackHook = r.Container.Labels["bulwark.hook.rollback"]
-		// Forward labels so verify-before-pull honors a break-glass override.
+		// Per-container health wait (bulwark.health.timeout); 0 = daemon default.
+		opts.HealthTimeout = docker.ParseLabels(r.Container.Labels).HealthTimeout
+		// Forward labels so verify-before-pull honors a break-glass override
+		// (operator-set labels only; see the hook comment above).
 		opts.Labels = r.Container.Labels
+		// Never carry an image-baked bulwark.* label onto the next image.
+		opts.DropLabels = r.ImageBakedLabels
 		logger.Info("apply: starting", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", opts.SnapshotTarget, "project", project)
 		// Pass the SAME digest-pinned target the trust gate above just verified
 		// (pinnedRef(r), the identical helper used at the gate call ~30 lines up)
@@ -278,6 +310,9 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, logger *slog
 // eligibleForApply implements the SAFE-or-approved-REVIEW rule. A nil store
 // disables the approval lookup, which means only SAFE updates qualify.
 func eligibleForApply(r scanner.Result, st *store.Store) bool {
+	if len(r.LabelProblems) > 0 {
+		return false // unusable bulwark.* labels: held, never auto-applied
+	}
 	switch r.Assessment.Level {
 	case types.RiskSafe:
 		return true

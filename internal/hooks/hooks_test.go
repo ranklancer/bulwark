@@ -56,7 +56,7 @@ exit 0
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	runner := ExecRunner{}
+	runner := ExecRunner{HooksRoot: dir}
 	out, err := runner.Run(context.Background(), path, Context{
 		Action:    ActionPreUpdate,
 		Container: "sonarr",
@@ -80,7 +80,7 @@ exit 7
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	out, err := ExecRunner{}.Run(context.Background(), path, Context{Action: ActionPreUpdate}, 5*time.Second)
+	out, err := ExecRunner{HooksRoot: dir}.Run(context.Background(), path, Context{Action: ActionPreUpdate}, 5*time.Second)
 	if err == nil {
 		t.Fatal("expected error on exit code 7")
 	}
@@ -98,7 +98,7 @@ sleep 5
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	_, err := ExecRunner{}.Run(context.Background(), path, Context{}, 50*time.Millisecond)
+	_, err := ExecRunner{HooksRoot: dir}.Run(context.Background(), path, Context{}, 50*time.Millisecond)
 	if err == nil {
 		t.Fatal("expected timeout error")
 	}
@@ -118,7 +118,7 @@ exit 0
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	out, err := ExecRunner{}.Run(context.Background(), path, Context{}, 5*time.Second)
+	out, err := ExecRunner{HooksRoot: dir}.Run(context.Background(), path, Context{}, 5*time.Second)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -189,16 +189,24 @@ func TestExecRunner_HooksRoot_RejectsSymlinkEscape(t *testing.T) {
 	}
 }
 
-func TestExecRunner_NoHooksRoot_LegacyBehaviour(t *testing.T) {
+// An empty HooksRoot is NOT "any path": it means DefaultHooksRoot, so a hook
+// outside it is refused even though no root was configured (U10c / M3).
+func TestExecRunner_NoHooksRoot_UsesDefaultRoot(t *testing.T) {
 	dir := t.TempDir()
 	hook := filepath.Join(dir, "ok.sh")
 	if err := os.WriteFile(hook, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	// Empty HooksRoot should accept any executable path.
 	r := ExecRunner{}
-	if _, err := r.Run(context.Background(), hook, Context{}, time.Second); err != nil {
-		t.Errorf("legacy hook rejected: %v", err)
+	if got := r.Root(); got != DefaultHooksRoot {
+		t.Fatalf("Root() = %q, want %q", got, DefaultHooksRoot)
+	}
+	if _, err := r.Run(context.Background(), hook, Context{}, time.Second); err == nil {
+		t.Fatal("hook outside the default hooks_root must be refused")
+	}
+	// An executable that exists in every image is still refused.
+	if _, err := r.Run(context.Background(), "/bin/sh", Context{}, time.Second); err == nil {
+		t.Fatal("/bin/sh outside the default hooks_root must be refused")
 	}
 }
 
@@ -213,7 +221,7 @@ exit 0
 	if err := os.WriteFile(path, []byte(script), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	out, _ := ExecRunner{}.Run(context.Background(), path, Context{Action: ActionPreUpdate}, 5*time.Second)
+	out, _ := ExecRunner{HooksRoot: dir}.Run(context.Background(), path, Context{Action: ActionPreUpdate}, 5*time.Second)
 	if !strings.Contains(string(out), "not-leaked") {
 		t.Errorf("daemon BULWARK_SLACK_WEBHOOK leaked into hook env: %s", out)
 	}
@@ -277,5 +285,16 @@ func TestTrimOutput(t *testing.T) {
 	long := trimOutput(bytes.Repeat([]byte("a"), 1024))
 	if !strings.HasSuffix(long, "...") {
 		t.Errorf("long output not marked as truncated: ends in %q", long[len(long)-10:])
+	}
+}
+
+func TestExecRunner_RelativeRootAndHookRefused(t *testing.T) {
+	if _, err := (ExecRunner{HooksRoot: "hooks"}).Run(context.Background(), "/hooks/x.sh", Context{}, time.Second); err == nil ||
+		!strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("relative hooks_root must be refused, got %v", err)
+	}
+	dir := t.TempDir()
+	if _, err := (ExecRunner{HooksRoot: dir}).Run(context.Background(), "x.sh", Context{}, time.Second); !errors.Is(err, ErrHookOutsideRoot) {
+		t.Fatalf("relative hook path must be refused, got %v", err)
 	}
 }
