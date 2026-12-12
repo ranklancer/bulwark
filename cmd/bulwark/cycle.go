@@ -128,7 +128,10 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				logger.Info("apply: outside maintenance window; applying security-urgent SAFE updates only (auto_apply_urgent_safe)",
 					"now", now().Format(time.RFC3339),
 					"urgent_safe", len(urgent))
-				applyResults = urgent
+				// Carry failed-held peers along (they never apply) so a
+				// held failed dependency still stack-skips its urgent
+				// dependents.
+				applyResults = withFailedHolds(urgent, results, cfg.Store, cfg.Gate)
 			} else {
 				res.ApplyGated = true
 				logger.Info("apply: outside maintenance window; skipping apply phase",

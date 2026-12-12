@@ -507,6 +507,27 @@ func (b *failureBackstop) lookup(k store.FailedApplyKey) *store.FailedApplyRecor
 	return nil
 }
 
+// withFailedHolds returns subset plus every result in all that is held by
+// the failure memory. Those are never applied, but passing them to the apply
+// phase lets it stack-skip their compose dependents when only a subset (the
+// urgent updates outside the maintenance window) is being applied.
+func withFailedHolds(subset, all []scanner.Result, st *store.Store, gate *verify.Gate) []scanner.Result {
+	in := make(map[string]bool, len(subset))
+	for _, r := range subset {
+		in[r.Container.Name] = true
+	}
+	out := append([]scanner.Result(nil), subset...)
+	for _, r := range all {
+		if in[r.Container.Name] || r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
+			continue
+		}
+		if tier, _ := applyEligibility(r, st, gate); tier == tierFailedHold {
+			out = append(out, r)
+		}
+	}
+	return out
+}
+
 // latestDecision returns the most recent approval decision for r's container
 // and digest. Records are keyed by container name today (queue approve, the
 // API); the container-ID key is checked too, and the newer decision wins so a

@@ -490,3 +490,37 @@ func TestU10e_RunWarnsWhenVerifyExplicitlyOff(t *testing.T) {
 		t.Fatalf("run --apply with verify off must warn loudly at startup; stderr=%s", stderr.String())
 	}
 }
+
+// Review 5, finding 1: outside the maintenance window only urgent updates are
+// applied, but a failed-held dependency must still stack-skip its urgent
+// dependent.
+func TestU10e_UrgentSubsetKeepsFailedDependencyStackSkip(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	mk := func(name, deps string, digest string) scanner.Result {
+		r := u10eResult(types.RiskSafe)
+		r.Container.ID, r.Container.Name, r.RegistryDigest = "id-"+name, name, digest
+		r.Container.Labels = map[string]string{"com.docker.compose.project": "demo", "com.docker.compose.service": name}
+		if deps != "" {
+			r.Container.Labels["com.docker.compose.depends_on"] = deps
+		}
+		return r
+	}
+	db := mk("db", "", "sha256:"+strings.Repeat("1", 64))
+	web := mk("web", "db:service_started:true", "sha256:"+strings.Repeat("2", 64))
+	pinResults(t, st, []scanner.Result{db, web})
+	if err := st.RecordFailedApply(store.FailedApplyRecord{FailedApplyKey: store.FailedApplyKey{ContainerName: "db", RegistryDigest: db.RegistryDigest}, RolledBack: true}); err != nil {
+		t.Fatal(err)
+	}
+	subset := withFailedHolds([]scanner.Result{web}, []scanner.Result{db, web}, st, scanGate())
+	if len(subset) != 2 {
+		t.Fatalf("the failed-held dependency must ride along, got %d results", len(subset))
+	}
+	// nil Docker: an attempted apply of web would panic.
+	out := applyEligibleUpdates(context.Background(), subset, &updater.Updater{}, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	if oc := out["web"]; !oc.StackSkipped || oc.StackPeer != "db" {
+		t.Fatalf("web must be stack-skipped behind the held db, got %+v", out)
+	}
+	if _, ok := out["db"]; ok {
+		t.Fatal("db is held, never attempted")
+	}
+}
