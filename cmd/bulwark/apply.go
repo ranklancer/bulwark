@@ -25,6 +25,7 @@ type applyOutcome struct {
 	StackPeer    string // when StackSkipped, the peer container whose failure triggered the skip
 	Blocked      bool   // held by the deploy-time trust gate (verdict=block)
 	BreakGlass   bool   // trust gate failed but an audited break-glass override applied
+	HoldReason   string // when Blocked by something other than the trust gate (e.g. a snapshot hold): why, and how to unblock
 	Err          error
 	NewImage     string
 	OldImage     string
@@ -178,7 +179,7 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			logger.Warn("apply: held, snapshot wanted but no target", "container", r.Container.Name, "image", r.Container.Image, "reason", hold)
 			st.Audit(store.AuditEvent{Action: store.ActionApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
 			bus.Publish(api.Event{Type: api.EventApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
-			out[r.Container.Name] = applyOutcome{Blocked: true, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+			out[r.Container.Name] = applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
 			continue
 		}
 		if target != "" {
@@ -342,7 +343,14 @@ func eligibleForApply(r scanner.Result, st *store.Store) bool {
 
 // adjustEventActions overrides the Action field on events for which an
 // auto-apply attempt was made, so notifications show "Auto-updated" or
-// "ROLLBACK" instead of the default "Review needed".
+// "ROLLBACK" instead of the default "Review needed". Failure-class outcomes
+// (blocked by the trust gate, rolled back, failed without rolling back) also
+// get their reason prepended to the event Rationale so every channel's body
+// says why; the error text is scrubbed and truncated by notifier.FailureReason.
+//
+// A rollback that itself failed cannot be told apart yet: updater.Result has
+// no field for it (rollbackPreserved's return value is discarded), so it is
+// reported as an ordinary rollback.
 func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcome) {
 	for i, e := range events {
 		oc, ok := applyMap[e.Container]
@@ -352,14 +360,48 @@ func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcom
 		switch {
 		case oc.Blocked:
 			events[i].Action = types.ActionBlocked
+			held := "Held by the deploy-time trust gate; the update was NOT applied."
+			if oc.HoldReason != "" {
+				held = "Held: " + oc.HoldReason + ". The update was NOT applied."
+			}
+			events[i].Rationale = withFailureReason(held, e.Rationale)
 		case oc.StackSkipped:
 			events[i].Action = types.ActionStackSkipped
 		case oc.RolledBack:
 			events[i].Action = types.ActionRolledBack
+			events[i].Rationale = withFailureReason(failureLine("Update failed and was rolled back", oc.Err), e.Rationale)
 		case oc.Success:
 			events[i].Action = types.ActionAutoUpdated
+		case oc.Err != nil:
+			// Apply failed with no rollback. The failing stage is unknown
+			// (inspect, verify, hook, pull and snapshot errors all precede
+			// any change to the service), so do not claim the service is
+			// up or down; tell the operator to check.
+			events[i].Action = types.ActionFailed
+			events[i].Rationale = withFailureReason(didNotCompleteLine(oc.Err), e.Rationale)
 		}
 	}
+}
+
+func didNotCompleteLine(err error) string {
+	if reason := notifier.FailureReason(err); reason != "" {
+		return "Update did not complete: " + reason + ". Check the container's state."
+	}
+	return "Update did not complete. Check the container's state."
+}
+
+func failureLine(prefix string, err error) string {
+	if reason := notifier.FailureReason(err); reason != "" {
+		return prefix + ": " + reason
+	}
+	return prefix + "."
+}
+
+func withFailureReason(reason, rationale string) string {
+	if rationale == "" {
+		return reason
+	}
+	return reason + "\n" + rationale
 }
 
 // pinnedRef returns the ref that must be verified and applied for this scan
