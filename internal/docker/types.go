@@ -36,6 +36,11 @@ type ImageInspect struct {
 	ID          string
 	RepoTags    []string
 	RepoDigests []string
+	// Labels are the image's own LABELs (Config.Labels), as baked in by the
+	// image publisher. Never nil after normalize. Docker merges these into
+	// every container created from the image, so they are what separates a
+	// publisher-set label from an operator-set one (see OperatorLabels).
+	Labels map[string]string
 }
 
 // HealthStatus is the parsed value of /containers/<id>/json's State.Health.Status.

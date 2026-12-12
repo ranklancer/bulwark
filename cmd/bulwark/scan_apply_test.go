@@ -44,6 +44,9 @@ type stubUpdaterDocker struct {
 	// dependency-first ordering.
 	pullMu    sync.Mutex
 	pullOrder []string
+
+	// lastCreate is the config passed to the most recent CreateContainer.
+	lastCreate docker.CreateContainerConfig
 }
 
 func (s *stubUpdaterDocker) PullImage(_ context.Context, ref string) error {
@@ -83,8 +86,9 @@ func (s *stubUpdaterDocker) RenameContainer(_ context.Context, id, newName strin
 	}
 	return nil
 }
-func (s *stubUpdaterDocker) CreateContainer(_ context.Context, name string, _ docker.CreateContainerConfig) (string, error) {
+func (s *stubUpdaterDocker) CreateContainer(_ context.Context, name string, cfg docker.CreateContainerConfig) (string, error) {
 	atomic.AddInt32(&s.creates, 1)
+	s.lastCreate = cfg
 	id := "new-" + name
 	s.containers[id] = &docker.ContainerInspect{
 		ID:      id,
