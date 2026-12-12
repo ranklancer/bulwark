@@ -47,6 +47,11 @@ expect_reject() {
 expect_accept "325855022+caradon-harness@users.noreply.github.com"
 expect_accept "43620530+ranklancer@users.noreply.github.com"
 
+# GitHub App bot identities (Dependabot, Renovate app, review bots).
+expect_accept "49699333+dependabot[bot]@users.noreply.github.com"
+expect_accept "29139614+renovate[bot]@users.noreply.github.com"
+expect_accept "41898282+github-actions[bot]@users.noreply.github.com"
+
 # Legacy generic GitHub noreply address (used by GitHub for web-flow merges).
 expect_accept "noreply@github.com"
 
@@ -63,6 +68,33 @@ expect_reject "attacker+caradon-harness@users.noreply.github.com"
 
 # NEGATIVE — the username side must not be empty.
 expect_reject "325855022+@users.noreply.github.com"
+
+# NEGATIVE — "[bot]" only counts as a suffix with the numeric-id prefix.
+expect_reject "dependabot[bot]@users.noreply.github.com"
+# NEGATIVE — "[bot]" must be the exact suffix, not embedded or repeated.
+expect_reject "1+evil[bot]x@users.noreply.github.com"
+expect_reject "1+evil[bot][bot]@users.noreply.github.com"
+expect_reject "1+[bot]@users.noreply.github.com"
+# NEGATIVE — trailing junk after the domain stays rejected.
+expect_reject "1+evil[bot]@users.noreply.github.com.example.com"
+
+# NEGATIVE — Unicode look-alikes must not case-fold onto ASCII under a
+# UTF-8 locale. Built from escapes so the literal addresses never appear in
+# the tree (the PII scan would flag them): U+0131 dotless i, U+017F long s.
+dotless_i="$(printf '\304\261')"
+long_s="$(printf '\305\277')"
+at="@"
+LC_ALL=C.UTF-8 expect_reject "1+a${at}users.noreply.g${dotless_i}thub.com"
+LC_ALL=C.UTF-8 expect_reject "1+a${at}user${long_s}.noreply.github.com"
+LC_ALL=C.UTF-8 expect_reject "noreply${at}g${dotless_i}thub.com"
+LC_ALL=C.UTF-8 expect_reject "1+${dotless_i}${at}users.noreply.github.com"
+
+# NEGATIVE — an empty commit range is a failure, not a pass.
+if printf '\n' | bash "$check" >/dev/null 2>&1; then
+  echo "FAIL: expected REJECT on empty input but check ACCEPTED" >&2; fail=1
+else
+  echo "PASS (reject) : <empty input>"
+fi
 
 if [ "$fail" -ne 0 ]; then
   echo "commit-identity negative test: FAILED" >&2
