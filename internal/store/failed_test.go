@@ -73,10 +73,11 @@ func TestFailedApply_CorruptFailsClosed(t *testing.T) {
 	}
 }
 
-func TestFailedApply_CapKeepsNewest(t *testing.T) {
+func TestFailedApply_NoRecordIsDropped(t *testing.T) {
 	st, _ := Open(t.TempDir())
 	t0 := time.Date(2026, 1, 1, 0, 0, 0, 0, time.UTC)
-	for i := 0; i <= maxFailedRecords; i++ {
+	const n = 600
+	for i := 0; i < n; i++ {
 		if err := st.RecordFailedApply(FailedApplyRecord{
 			FailedApplyKey: FailedApplyKey{ContainerName: "c", RegistryDigest: "sha256:" + time.Duration(i).String()},
 			FailedAt:       t0.Add(time.Duration(i) * time.Minute),
@@ -84,11 +85,7 @@ func TestFailedApply_CapKeepsNewest(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	entries, err := st.loadFailed()
-	if err != nil || len(entries) != maxFailedRecords {
-		t.Fatalf("cap: %d %v", len(entries), err)
-	}
-	if rec, _ := st.LookupFailedApply(FailedApplyKey{ContainerName: "c", RegistryDigest: "sha256:0s"}); rec != nil {
-		t.Fatal("the oldest record is dropped first")
+	if rec, _ := st.LookupFailedApply(FailedApplyKey{ContainerName: "c", RegistryDigest: "sha256:0s"}); rec == nil {
+		t.Fatal("the oldest failure must still hold (dropping it would fail open)")
 	}
 }

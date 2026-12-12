@@ -524,3 +524,19 @@ func TestU10e_UrgentSubsetKeepsFailedDependencyStackSkip(t *testing.T) {
 		t.Fatal("db is held, never attempted")
 	}
 }
+
+// Review 6, finding 1: a failed dependency that a human then rejected is still
+// a held failed dependency and keeps its dependents skipped.
+func TestU10e_RejectedFailedDependencyKeepsStackSkipped(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	r := u10eResult(types.RiskSafe)
+	if err := st.RecordFailedApply(store.FailedApplyRecord{FailedApplyKey: store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest}, RolledBack: true}); err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: "sonarr", RegistryDigest: u10eDigest}, Decision: store.DecisionRejected}); err != nil {
+		t.Fatal(err)
+	}
+	if tier, why := applyEligibility(r, st, scanGate()); tier != tierFailedHold || !strings.Contains(why, "rejected") {
+		t.Fatalf("want a failed hold naming the reject, got %v %q", tier, why)
+	}
+}

@@ -91,8 +91,8 @@ With `--apply`, an update auto-applies only when **all** of these hold:
 4. No human rejected the digest.
 5. That digest has not failed or rolled back before, or a human approved it
    again after the failure. Failures are remembered in
-   `<data-dir>/failed-applies.json` (keyed by container name and digest, newest
-   512 kept, writes serialised within one process only); an
+   `<data-dir>/failed-applies.json` (keyed by container name and digest, never
+   pruned, writes serialised within one process only); an
    unreadable file holds every update, and a failure that cannot be written is
    held in memory until restart. Any failure counts, including a pull or
    pre-update hook failure that never touched the container, so a transient

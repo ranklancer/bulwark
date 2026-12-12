@@ -445,6 +445,10 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 		return tierHold, "approval state unreadable: " + err.Error()
 	}
 	if dec != nil && dec.Decision == store.DecisionRejected {
+		if failed != nil {
+			// Still a held failed dependency: keep its stack skipped.
+			return tierFailedHold, "rejected by a human after it failed"
+		}
 		return tierHold, "rejected by a human" // a veto holds even a signed SAFE update
 	}
 	approved := dec != nil && dec.Decision == store.DecisionApproved

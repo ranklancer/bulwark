@@ -41,11 +41,6 @@ type FailedApplyRecord struct {
 
 const failedSchemaVersion = 1
 
-// maxFailedRecords bounds the file. The oldest records are dropped first; a
-// dropped record only matters if that exact digest is still pending AND was
-// never re-approved, and the per-cycle volume of failures is tiny.
-const maxFailedRecords = 512
-
 type failedFile struct {
 	Version int                 `json:"version"`
 	Entries []FailedApplyRecord `json:"entries"`
@@ -110,11 +105,10 @@ func (s *Store) RecordFailedApply(rec FailedApplyRecord) error {
 	if !found {
 		entries = append(entries, rec)
 	}
-	// Newest first, then cap.
+	// Newest first. No cap: dropping a record would let a held digest
+	// re-apply without a re-approval (fail open). Failures are rare, so the
+	// file stays small.
 	sort.SliceStable(entries, func(i, j int) bool { return entries[i].FailedAt.After(entries[j].FailedAt) })
-	if len(entries) > maxFailedRecords {
-		entries = entries[:maxFailedRecords]
-	}
 	data, err := json.MarshalIndent(failedFile{Version: failedSchemaVersion, Entries: entries}, "", "  ")
 	if err != nil {
 		return fmt.Errorf("store: encode failed applies: %w", err)
