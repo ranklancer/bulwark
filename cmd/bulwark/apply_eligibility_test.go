@@ -301,11 +301,11 @@ func TestU10e_ApprovalDoesNotSilenceApplyOutcome(t *testing.T) {
 	st, _ := store.Open(t.TempDir())
 	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
 	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionRolledBack}}
-	kept, silenced := filterByApproval(st, ev, map[string]applyOutcome{"sonarr": {RolledBack: true}}, false, quietLogger())
+	kept, silenced := filterByApproval(st, ev, map[string]applyOutcome{"sonarr": {RolledBack: true}}, nil, quietLogger())
 	if len(kept) != 1 || silenced != 0 {
 		t.Fatalf("rollback of an approved digest must notify, kept=%v silenced=%d", kept, silenced)
 	}
-	kept, silenced = filterByApproval(st, ev, nil, false, quietLogger())
+	kept, silenced = filterByApproval(st, ev, nil, nil, quietLogger())
 	if len(kept) != 0 || silenced != 1 {
 		t.Fatalf("with no apply attempt an approval still silences, kept=%v silenced=%d", kept, silenced)
 	}
@@ -349,7 +349,7 @@ func TestU10e_HeldAfterFailureKeepsNotifying(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionNeedsReview}}
-	if kept, _ := filterByApproval(st, ev, nil, false, quietLogger()); len(kept) != 1 {
+	if kept, _ := filterByApproval(st, ev, nil, nil, quietLogger()); len(kept) != 1 {
 		t.Fatal("a digest held after failure must keep notifying until re-approved")
 	}
 }
@@ -399,7 +399,7 @@ func TestU10e_HeldApprovedKeepsNotifying(t *testing.T) {
 	st, _ := store.Open(t.TempDir())
 	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
 	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionNeedsReview}}
-	if kept, _ := filterByApproval(st, ev, nil, true, quietLogger()); len(kept) != 1 {
+	if kept, _ := filterByApproval(st, ev, nil, map[string]bool{"sonarr": true}, quietLogger()); len(kept) != 1 {
 		t.Fatal("an approved update held by the apply phase must keep notifying")
 	}
 }
@@ -416,5 +416,27 @@ func TestU10e_UnscannedDigestIsNotClean(t *testing.T) {
 	out := applyEligibleUpdates(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(stub), st, nil, quietLogger(), gate, api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.Blocked || stub.pulls != 0 {
 		t.Fatalf("an unscanned digest must be blocked, got %+v pulls=%d", oc, stub.pulls)
+	}
+}
+
+// Review 3, finding 1: break-glass never waves through a digest nobody
+// scanned, for a pinned or a signed update.
+func TestU10e_BreakGlassDoesNotCoverUnscanned(t *testing.T) {
+	for name, pinned := range map[string]bool{"pinned": true, "signed": false} {
+		t.Run(name, func(t *testing.T) {
+			st, _ := store.Open(t.TempDir())
+			if pinned {
+				approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
+			}
+			gate := signingGate(true)
+			gate.Vulns = cve.TrivyDirSource{Dir: t.TempDir()} // nothing scanned
+			r := u10eResult(types.RiskSafe)
+			r.Container.Labels = map[string]string{"bulwark.verify.break-glass": "old incident", "bulwark.verify.break-glass-expires": "2099-01-01T00:00:00Z"}
+			stub := u10eStub(docker.HealthHealthy)
+			out := applyEligibleUpdates(context.Background(), []scanner.Result{r}, u10eUpdater(stub), st, nil, quietLogger(), gate, api.NewMetrics(), nil)
+			if oc := out["sonarr"]; !oc.Blocked || stub.pulls != 0 {
+				t.Fatalf("break-glass must not apply an unscanned digest, got %+v pulls=%d", oc, stub.pulls)
+			}
+		})
 	}
 }

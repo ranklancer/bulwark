@@ -104,10 +104,10 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 	// Auto-apply qualifying updates BEFORE notifications. This lets us
 	// surface "Auto-updated" / "ROLLBACK" notifications instead of
 	// double-notifying ("update available" then "applied").
-	// applyRan: the apply phase considered EVERY result this cycle (not
-	// gated, not the urgent-only subset), so an approved update without an
-	// outcome was held and must keep notifying.
-	applyRan := false
+	// considered: the containers the apply phase looked at this cycle (all
+	// of them, or the urgent-only subset outside the window). An approved
+	// one without an outcome was held and must keep notifying.
+	considered := map[string]bool{}
 	if cfg.Apply && cfg.Updater != nil {
 		// Maintenance-window gate: when configured, only mutate
 		// containers during a permitted window. Scans still run
@@ -137,7 +137,9 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				applyResults = nil
 			}
 		}
-		applyRan = len(applyResults) == len(results) && applyResults != nil
+		for _, r := range applyResults {
+			considered[r.Container.Name] = true
+		}
 		switch {
 		case applyResults == nil:
 			// gated — nothing to apply this cycle
@@ -160,7 +162,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		// Approval decisions take priority — they silence forever, not just
 		// within the TTL window. We filter them out first so subsequent steps
 		// only see still-pending events.
-		afterApproval, approvalSilenced := filterByApproval(cfg.Store, allEvents, res.Applies, applyRan, logger)
+		afterApproval, approvalSilenced := filterByApproval(cfg.Store, allEvents, res.Applies, considered, logger)
 		res.ApprovalSilenced = approvalSilenced
 
 		afterDedup, dedupSilenced := filterByDedup(cfg.Store, afterApproval, res.FinishedAt, cfg.DedupTTL, logger)

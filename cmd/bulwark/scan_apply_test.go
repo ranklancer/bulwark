@@ -5,6 +5,7 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -390,7 +391,7 @@ func TestScanApply_DryRunRecordsNoMutation(t *testing.T) {
 	events, _ := st.ReadAudit(0)
 	found := false
 	for _, e := range events {
-		if e.Action == store.ActionApplied && e.Detail == "dry-run" {
+		if e.Action == store.ActionApplied && strings.HasPrefix(e.Detail, "dry-run") {
 			found = true
 			break
 		}

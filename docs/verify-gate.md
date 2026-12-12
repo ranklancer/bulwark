@@ -78,9 +78,9 @@ With `--apply`, an update auto-applies only when **all** of these hold:
 2. Either a human approved (pinned) that exact digest with `bulwark queue
    approve` (or the dashboard), **or** it is SAFE and the gate verified its
    signature against a trusted identity or key with the signature axis in
-   `block` mode. A break-glass label does not stand in for a pin, but it can
-   still override a blocking verdict (including a vulnerability block) on an
-   update that is pinned or signed.
+   `block` mode. A break-glass label does not stand in for a pin. It can still
+   override a blocking verdict (including a known vulnerability) on an update
+   that is pinned or signed, but never for a digest that was not scanned.
 3. The gate passes it. For a pinned digest the signature axis is evaluated in
    `warn` (the pin stands in for the publisher's signature, and a missing
    signature is still reported as would-block); the vulnerability and
@@ -88,7 +88,8 @@ With `--apply`, an update auto-applies only when **all** of these hold:
 4. No human rejected the digest.
 5. That digest has not failed or rolled back before, or a human approved it
    again after the failure. Failures are remembered in
-   `<data-dir>/failed-applies.json` (keyed by container name and digest); an
+   `<data-dir>/failed-applies.json` (keyed by container name and digest, newest
+   512 kept, writes serialised within one process only); an
    unreadable file holds every update, and a failure that cannot be written is
    held in memory until restart. Any failure counts, including a pull or
    pre-update hook failure that never touched the container, so a transient

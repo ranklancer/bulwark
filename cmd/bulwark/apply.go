@@ -2,6 +2,7 @@ package main
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"log/slog"
 	"strings"
@@ -117,8 +118,8 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		// vulnerability and provenance axes still enforce. An unpinned SAFE
 		// update applies only when the gate VERIFIED a trusted signature; an
 		// unverified one stays REVIEW (a break-glass label does not stand in
-		// for a pin). A nil or disabled gate means verify was explicitly
-		// turned off; only pinned updates reach this point then.
+		// for a pin). Eligibility already required a blocking vulnerability
+		// scan, so a nil or disabled gate never reaches this point.
 		applyUpdater := u
 		if gate != nil && gate.Policy.Enabled {
 			evalGate := gate
@@ -142,6 +143,18 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 				out[r.Container.Name] = applyOutcome{Blocked: true, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
 				continue
 			case verify.DecisionBreakGlass:
+				if verdict.Vuln.Evaluated && verdict.Vuln.Err != nil {
+					// Decision C: nothing auto-applies unless a scan actually
+					// ran on this digest. A break-glass label lives on the
+					// container, not on a digest, so it must not wave through
+					// an image nobody scanned.
+					detail := "break-glass ignored: this digest was not scanned - " + verdict.Summary()
+					logger.Warn("apply: blocked by trust gate", "container", r.Container.Name, "image", r.Container.Image, "reason", detail)
+					st.Audit(store.AuditEvent{Action: store.ActionApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
+					bus.Publish(api.Event{Type: api.EventApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
+					out[r.Container.Name] = applyOutcome{Blocked: true, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+					continue
+				}
 				reason := ""
 				if verdict.BreakGlass != nil {
 					reason = verdict.BreakGlass.Reason
@@ -242,9 +255,10 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		// held until a human approves it again. A verify-before-pull block is
 		// not a failure of the update itself (nothing was touched) and is
 		// re-evaluated every cycle.
-		// A context cancelled before anything was rolled back (daemon
-		// shutdown) is not a verdict on the image either.
-		if !oc.Success && !res.VerifyBlocked && (res.RolledBack || ctx.Err() == nil) {
+		// A daemon shutdown (context cancelled, not timed out) that interrupts
+		// an update before any rollback is not a verdict on the image either.
+		// A deadline (e.g. the API-triggered scan timeout) still counts.
+		if !oc.Success && !res.VerifyBlocked && (res.RolledBack || !errors.Is(ctx.Err(), context.Canceled)) {
 			if err := st.RecordFailedApply(store.FailedApplyRecord{
 				FailedApplyKey: store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest},
 				Image:          r.Container.Image,
@@ -298,11 +312,11 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, gate *verify
 			}
 			continue
 		}
-		detail := "dry-run"
+		// Dry-run does not run the trust gate: the real run may still block
+		// (vulnerabilities, an unscanned digest) or hold (no verified signature).
+		detail := "dry-run (subject to the trust gate)"
 		if tier == tierSigned {
-			// Dry-run does not run the trust gate: this one applies for real
-			// only if its signature verifies against a trusted identity.
-			detail = "dry-run (needs a verified trusted signature)"
+			detail = "dry-run (subject to the trust gate; needs a verified trusted signature)"
 		}
 		oc := applyOutcome{
 			Success:  true,

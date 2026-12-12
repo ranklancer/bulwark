@@ -134,6 +134,12 @@ verify-gate answers a second, independent question just before apply: **"is
 daemon then logs a loud warning) and evaluated at the reconcile chokepoint, so
 nothing applies without passing it.
 
+> **Upgrading:** the signature mode now defaults to `block`. A config with
+> `verify.enabled: true` and `identities` but no `mode` and no cosign pin now
+> fails at startup: pin cosign, or set `mode: warn`. With no identities,
+> `admit`, `reconcile` and `capture` now block unsigned images instead of
+> warning.
+
 **What auto-applies with `--apply`.** An update auto-applies only when the
 gate ran a blocking vulnerability scan on it and passed it **and** either a human approved (pinned) that exact digest with
 `bulwark queue approve`, or it is SAFE and its signature verified against a
@@ -141,7 +147,9 @@ trusted identity or key in `block` mode. Everything else stays REVIEW. A pin
 stands in for the publisher's signature, so images whose publishers don't sign
 still update after review; the vulnerability and provenance axes still apply.
 A digest that failed or rolled back is remembered and is not retried until a
-human approves it again. Without a configured scanner (`verify.vuln.block_threshold`, `security.enabled`
+human approves it again. A break-glass label can still override a blocking
+verdict on a pinned or signed update, but never for a digest that was not
+scanned. Without a configured scanner (`verify.vuln.block_threshold`, `security.enabled`
 and a `security.cve_source` report_dir) nothing auto-applies and `--apply` only
 notifies, and a digest with no scan report yet is blocked as unscanned.
 BREAKING never auto-applies.
