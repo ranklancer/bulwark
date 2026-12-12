@@ -80,8 +80,15 @@ after v1 in section 6 (U11 to U13, U16, U17), plus the read-only MCP surface
      channels that reach the maintainer, verify on with the signature axis in
      `block`, and the dead-man alert from U20. U03's strict validation must
      accept it.
-   - Bulwark's compose profile is re-enabled only after the three items above
-     hold; the soak clock starts at that point.
+   - Snapshots on ZFS need the bulwark container to have `/dev/zfs` passed
+     in and `zfs allow` delegation on its datasets for the user it runs as,
+     because U10f makes `--apply` refuse to start without a working snapshot
+     backend.
+   - Expect more REVIEW items: after U10g, official images without an OCI
+     version label (for example `postgres`) on floating tags stay REVIEW.
+     Reading version evidence such as `PG_VERSION` is a post-v1 idea.
+   - Bulwark's compose profile is re-enabled only after the items above hold;
+     the soak clock starts at that point.
 1. A release candidate built by the release workflow, signed, with SBOM and
    provenance (U21), runs on the maintainer's TrueNAS host for **28
    consecutive days** with no manual intervention in bulwark itself.
