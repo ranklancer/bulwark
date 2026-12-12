@@ -2,6 +2,7 @@ package types
 
 import (
 	"encoding/json"
+	"strings"
 	"testing"
 )
 
@@ -76,5 +77,20 @@ func TestUnmarshalJSON_NullSafe(t *testing.T) {
 	}
 	if r != RiskUnknown {
 		t.Errorf("null → %v, want Unknown", r)
+	}
+}
+
+func TestValidateSnapshotTarget(t *testing.T) {
+	good := []string{"tank/docker/app", "/srv/data", "pool/with space", "a-b/c-d"}
+	for _, g := range good {
+		if err := ValidateSnapshotTarget(g); err != nil {
+			t.Errorf("%q: unexpected error %v", g, err)
+		}
+	}
+	bad := []string{"", "-r", "--recursive", "-", "tank/a\x00b", "tank/a\nb", "tank/\x7f", strings.Repeat("a", MaxSnapshotTargetLen+1)}
+	for _, b := range bad {
+		if err := ValidateSnapshotTarget(b); err == nil {
+			t.Errorf("%q: expected an error", b)
+		}
 	}
 }

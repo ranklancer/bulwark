@@ -171,6 +171,13 @@ type ApplyOptions struct {
 	// override is reachable.
 	Labels map[string]string
 
+	// DropLabels are label keys removed from the recreated container's
+	// config: the bulwark.* labels the old image baked in (scanner
+	// Result.ImageBakedLabels). Without this, Docker's merged inspect Config
+	// would carry them forward as explicit labels that no longer match the
+	// new image and so would look operator-set on the next scan.
+	DropLabels []string
+
 	// HealthTimeout, when positive, replaces Updater.HealthTimeout for this
 	// apply only (the bulwark.health.timeout label).
 	HealthTimeout time.Duration
@@ -370,6 +377,9 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 
 	// --- 5. Create the new container ---------------------------------------
 	createCfg, err := docker.NewCreateConfigFromInspect(insp, targetImage)
+	if err == nil {
+		createCfg, err = docker.WithoutLabels(createCfg, opts.DropLabels)
+	}
 	if err != nil {
 		_ = u.rollbackPreserved(ctx, insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
 		res.RolledBack = true

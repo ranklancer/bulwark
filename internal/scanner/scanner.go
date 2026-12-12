@@ -78,7 +78,12 @@ type Result struct {
 	// honoured. The container is still scanned and notified about, but it is
 	// held: never auto-applied until the labels are fixed.
 	LabelProblems []string
-	Err           error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// ImageBakedLabels lists the bulwark.* label keys the running image baked
+	// in. They have already been removed from Container.Labels; the apply
+	// pipeline also removes them from the recreated container so they are not
+	// carried forward as explicit labels onto the next image.
+	ImageBakedLabels []string
+	Err              error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -134,12 +139,60 @@ func (s *Scanner) Scan(ctx context.Context, all bool) ([]Result, error) {
 	return results, nil
 }
 
+func (s *Scanner) logger() *slog.Logger {
+	if s.Logger != nil {
+		return s.Logger
+	}
+	return slog.Default()
+}
+
 // scanOne is the per-container pipeline. Pre-network filtering happens first
 // so excluded containers don't burn network budget.
 func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
-	r := Result{Container: c}
+	// Label trust boundary: inspect the running image first so bulwark.*
+	// labels its publisher baked in are dropped before anything reads them.
+	// Every downstream consumer (opt-out, risk, hooks, snapshot, the verify
+	// gate's break-glass) reads r.Container.Labels, so they only ever see
+	// operator-set values.
+	var insp *docker.ImageInspect
+	if c.ImageID != "" {
+		if got, err := s.Docker.InspectImage(ctx, c.ImageID); err == nil {
+			insp = got
+		}
+	}
+	var labelSourceProblems, imageBaked []string
+	if insp != nil {
+		src := docker.OperatorLabels(c.Labels, insp.Labels)
+		c.Labels = src.Labels
+		imageBaked = src.Removed
+		labelSourceProblems = src.Problems
+		if len(src.Removed) > 0 {
+			s.logger().Warn("scan: ignoring bulwark label(s) baked into the image; only the operator may set them",
+				"container", c.Name, "labels", strings.Join(src.Removed, ","))
+		}
+	} else if gated := docker.GatedLabels(c.Labels); len(gated) > 0 {
+		// Fail closed: without the image's labels we cannot tell an
+		// operator-set label from a publisher-baked one, so the container is
+		// held from apply (never trusted) until the image can be inspected.
+		labelSourceProblems = append(labelSourceProblems, fmt.Sprintf(
+			"cannot verify that %s were set by the operator (running image could not be inspected)",
+			strings.Join(gated, ", ")))
+		// An unverifiable opt-out must hold, not hide: drop it so the
+		// container is still scanned and notified about.
+		if _, ok := c.Labels["bulwark.enable"]; ok {
+			kept := make(map[string]string, len(c.Labels))
+			for k, v := range c.Labels {
+				if k != "bulwark.enable" {
+					kept[k] = v
+				}
+			}
+			c.Labels = kept
+		}
+	}
+	r := Result{Container: c, ImageBakedLabels: imageBaked}
 
 	overrides := docker.ParseLabels(c.Labels)
+	overrides.Problems = append(overrides.Problems, labelSourceProblems...)
 	if !overrides.Enabled {
 		r.Skipped = true
 		r.SkipReason = "bulwark.enable=false on container"
@@ -157,11 +210,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		return r
 	}
 	if len(overrides.Problems) > 0 {
-		lg := s.Logger
-		if lg == nil {
-			lg = slog.Default()
-		}
-		lg.Warn("scan: unusable bulwark label(s); container held from auto-apply until fixed",
+		s.logger().Warn("scan: unusable bulwark label(s); container held from auto-apply until fixed",
 			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
 	}
 
@@ -184,11 +233,8 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	//   2. The container's local ImageID as a fallback. Not the registry digest,
 	//      but lets us at least detect a *change* relative to a freshly-resolved
 	//      registry digest if RepoDigests is missing.
-	if c.ImageID != "" {
-		insp, err := s.Docker.InspectImage(ctx, c.ImageID)
-		if err == nil && insp != nil {
-			r.LocalDigest = insp.DigestFor(ref.FullName())
-		}
+	if insp != nil {
+		r.LocalDigest = insp.DigestFor(ref.FullName())
 	}
 
 	regDigest, err := s.Registry.Resolve(ctx, ref)
