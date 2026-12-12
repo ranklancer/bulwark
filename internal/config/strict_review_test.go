@@ -3,6 +3,7 @@ package config
 import (
 	"strings"
 	"testing"
+	"time"
 )
 
 // S4: documents after the first used to be silently ignored.
@@ -24,7 +25,7 @@ func TestHealthTimeoutBounds(t *testing.T) {
 	}{
 		{"1s", true}, {"1h", true}, {"500ms", false}, {"61m", false}, {"500h", false},
 	} {
-		_, err := Load(writeTemp(t, "health:\n  timeout: "+c.val+"\n  interval: 500ms\n"))
+		_, err := Load(writeTemp(t, "health:\n  timeout: "+c.val+"\n  interval: 500ms\n  grace_period: 500ms\n"))
 		if (err == nil) != c.ok {
 			t.Errorf("health.timeout %s: err = %v, want ok=%v", c.val, err, c.ok)
 		}
@@ -84,5 +85,26 @@ classification:
 	cc := c.ClassifierConfig()
 	if cc.Policy.Default.String() != "breaking" || cc.Policy.Patch.String() != "review" || cc.ChangelogMaxChars != 123 {
 		t.Errorf("classification block did not round-trip: %+v", cc)
+	}
+}
+
+func TestLoad_TrailingEmptyDocumentAllowed(t *testing.T) {
+	for _, tail := range []string{"---\n", "---\n---\n", "...\n---\n# just a comment\n"} {
+		if _, err := Load(writeTemp(t, "docker:\n  host: unix:///x.sock\n"+tail)); err != nil {
+			t.Errorf("tail %q: %v", tail, err)
+		}
+	}
+	_, err := Load(writeTemp(t, "docker:\n  host: unix:///x.sock\n---\n---\nlogging:\n  level: debug\n"))
+	if err == nil || !strings.Contains(err.Error(), "multiple YAML documents") {
+		t.Fatalf("empty then non-empty doc: err = %v, want rejection", err)
+	}
+}
+
+func TestCheckHealthCombination_Grace(t *testing.T) {
+	if err := CheckHealthCombination(HealthSettings{Timeout: 10 * time.Second, GracePeriod: 10 * time.Second}); err == nil {
+		t.Error("grace >= timeout: want error")
+	}
+	if err := CheckHealthCombination(HealthSettings{}); err != nil {
+		t.Errorf("defaults: %v", err)
 	}
 }

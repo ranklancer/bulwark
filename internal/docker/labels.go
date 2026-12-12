@@ -6,7 +6,6 @@ import (
 	"strings"
 	"time"
 
-	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -104,8 +103,8 @@ func ParseLabels(labels map[string]string) LabelOverrides {
 			out.RollbackHook = v
 		case "health.timeout":
 			d, err := time.ParseDuration(strings.TrimSpace(v))
-			if err != nil || d < config.MinHealthTimeout || d > config.MaxHealthTimeout {
-				out.problem("%s=%q is not a duration between %s and %s (e.g. 300s)", k, v, config.MinHealthTimeout, config.MaxHealthTimeout)
+			if err != nil || d < types.MinHealthTimeout || d > types.MaxHealthTimeout {
+				out.problem("%s=%q is not a duration between %s and %s (e.g. 300s)", k, v, types.MinHealthTimeout, types.MaxHealthTimeout)
 				break
 			}
 			out.HealthTimeout = d

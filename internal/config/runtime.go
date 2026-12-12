@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/scheduler"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // validateSchedule rejects schedule settings that would otherwise be dropped
@@ -58,11 +59,10 @@ type HealthSettings struct {
 	GracePeriod time.Duration
 }
 
-// Bounds for the post-update health wait. The scan loop is sequential, so one
-// container's wait must not be able to stall it for hours.
+// Bounds for the post-update health wait live in pkg/types (shared leaf).
 const (
-	MinHealthTimeout = time.Second
-	MaxHealthTimeout = time.Hour
+	MinHealthTimeout = types.MinHealthTimeout
+	MaxHealthTimeout = types.MaxHealthTimeout
 )
 
 // Built-in health defaults used by validation when a value is unset (these
@@ -70,6 +70,7 @@ const (
 const (
 	defaultHealthTimeout  = 60 * time.Second
 	defaultHealthInterval = 2 * time.Second
+	DefaultHealthGrace    = 5 * time.Second
 )
 
 func parsePositiveDuration(key, v string) (time.Duration, error) {
@@ -116,9 +117,19 @@ func (c *Config) validateHealth() error {
 	if err != nil {
 		return err
 	}
-	// threshold consecutive healthy polls take about threshold*interval; if
-	// that cannot fit inside the timeout every update would be rolled back.
-	timeout, interval, threshold := hs.Timeout, hs.Interval, hs.Threshold
+	// Config-only validation checks the grace period only when it is set
+	// explicitly; the built-in default is checked on resolved values at startup.
+	return checkHealth(hs, false)
+}
+
+// CheckHealthCombination cross-checks resolved health values (zero = the
+// updater's built-in default): threshold consecutive healthy polls take about
+// threshold*interval, which must fit inside the timeout, and the timeout must
+// outlast the startup grace; otherwise every update would be rolled back.
+func CheckHealthCombination(hs HealthSettings) error { return checkHealth(hs, true) }
+
+func checkHealth(hs HealthSettings, defaultGrace bool) error {
+	timeout, interval, threshold, grace := hs.Timeout, hs.Interval, hs.Threshold, hs.GracePeriod
 	if timeout == 0 {
 		timeout = defaultHealthTimeout
 	}
@@ -128,9 +139,15 @@ func (c *Config) validateHealth() error {
 	if threshold == 0 {
 		threshold = 1
 	}
+	if grace == 0 && defaultGrace {
+		grace = DefaultHealthGrace
+	}
 	if time.Duration(threshold)*interval >= timeout {
 		return fmt.Errorf("health.threshold (%d) * health.interval (%s) = %s must be shorter than health.timeout (%s), otherwise every update would be rolled back",
 			threshold, interval, time.Duration(threshold)*interval, timeout)
+	}
+	if grace != 0 && grace >= timeout {
+		return fmt.Errorf("health.grace_period (%s) must be shorter than health.timeout (%s), otherwise every update would be rolled back", grace, timeout)
 	}
 	return nil
 }

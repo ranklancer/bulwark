@@ -161,6 +161,9 @@ func (h *StateHandler) patchSettingsSection(w http.ResponseWriter, r *http.Reque
 	}
 	out, err := h.ConfigStore.PatchSectionValidated(section, raw, decodeStrictJSON,
 		func(o configstore.SettingsOverride) error {
+			if base.Schedule.ScanInterval != "" && o.Schedule != nil && o.Schedule.CheckCron != nil && *o.Schedule.CheckCron != "" {
+				return errors.New("schedule.check cannot be set from the dashboard: the schedule comes from scan_interval in the config file; remove scan_interval there to use a cron expression from the dashboard")
+			}
 			return base.WithUISettings(o.ToUISettings()).Validate()
 		})
 	if err != nil {

@@ -254,3 +254,30 @@ func TestServe_APIDisabledRefuses(t *testing.T) {
 		t.Fatalf("serve must refuse api.enabled=false: %v", err)
 	}
 }
+
+// The cross-check runs on the FINAL resolved values: a flag timeout that is
+// individually in range but too short for the config's interval/threshold (or
+// the startup grace) fails instead of guaranteeing a rollback.
+func TestResolveHealth_CrossChecksResolvedValues(t *testing.T) {
+	cfg := loadCfg(t, "health:\n  interval: 10s\n  threshold: 3\n") // needs 30s
+	if _, err := resolveHealth(cfg, 20*time.Second, true, false); err == nil {
+		t.Error("flag 20s with 3*10s polling: want error")
+	}
+	if _, err := resolveHealth(cfg, 45*time.Second, true, false); err != nil {
+		t.Errorf("flag 45s: %v", err)
+	}
+	if _, err := resolveHealth(nil, 3*time.Second, true, false); err == nil {
+		t.Error("flag 3s <= default 5s grace: want error")
+	}
+}
+
+func TestCheckHealthTimeoutFlag(t *testing.T) {
+	for _, d := range []time.Duration{0, time.Millisecond, 2 * time.Hour} {
+		if checkHealthTimeoutFlag(d) == nil {
+			t.Errorf("%s: want error", d)
+		}
+	}
+	if err := checkHealthTimeoutFlag(time.Minute); err != nil {
+		t.Error(err)
+	}
+}

@@ -471,3 +471,23 @@ func TestScan_UnsupportedLabel_HeldButStillClassified(t *testing.T) {
 		}
 	}
 }
+
+// An excluded container is skipped without the per-cycle label warning.
+func TestScan_ExcludedContainer_NoLabelWarning(t *testing.T) {
+	fd := &fakeDocker{containers: []docker.Container{{
+		ID: "c1", Name: "app", Image: "ghcr.io/owner/app:1.2.3", ImageID: "sha256:local",
+		Labels: map[string]string{"bulwark.bogus": "x"},
+	}}}
+	var logs bytes.Buffer
+	s := newScanner(t, fd, &fakeRegistry{}, nil)
+	s.Config = config.Defaults()
+	s.Config.Exclude.Containers = []string{"app"}
+	s.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	results, _ := s.Scan(context.Background(), false)
+	if !results[0].Skipped {
+		t.Fatalf("want skipped, got %+v", results[0])
+	}
+	if contains(logs.String(), "unusable bulwark label") {
+		t.Errorf("excluded container warned: %q", logs.String())
+	}
+}

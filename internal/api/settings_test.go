@@ -240,3 +240,19 @@ func TestStateAPI_PatchSettings_InvalidValueNotPersisted(t *testing.T) {
 		}
 	}
 }
+
+// A file scan_interval owns the schedule; a dashboard cron is refused with a
+// message that says where the interval comes from.
+func TestStateAPI_PatchSchedule_FileScanIntervalExplained(t *testing.T) {
+	h, cs := newStateHandlerWithConfigStore(t)
+	c := config.Defaults()
+	c.Schedule.ScanInterval = "1h"
+	h.LoadedConfig = c
+	code, body := patchSection(t, h, "schedule", `{"check":"0 3 * * *"}`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "scan_interval in the config file") {
+		t.Fatalf("status=%d body=%s, want 400 naming the config-file scan_interval", code, body)
+	}
+	if cs.Settings().Schedule != nil {
+		t.Errorf("rejected patch persisted: %+v", cs.Settings().Schedule)
+	}
+}

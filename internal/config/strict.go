@@ -178,12 +178,20 @@ func decodeStrict(src []byte, cfg *Config) error {
 	}
 	// Only one document is supported: anything after the first would be
 	// silently ignored.
-	var extra yaml.Node
-	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+	// A trailing empty/null document (a stray closing '---') is harmless and
+	// allowed; a non-empty one is refused.
+	for {
+		var extra yaml.Node
+		err := dec.Decode(&extra)
+		if errors.Is(err, io.EOF) {
+			break
+		}
 		if err != nil {
 			return err
 		}
-		return errors.New("multiple YAML documents not supported: remove everything after the first '---'")
+		if !emptyDocument(&extra) {
+			return errors.New("multiple YAML documents not supported: remove everything after the first '---'")
+		}
 	}
 	return nil
 }
@@ -294,4 +302,19 @@ func editDistance(a, b string) int {
 		prev = cur
 	}
 	return prev[len(b)]
+}
+
+// emptyDocument reports whether n is an empty or null YAML document.
+func emptyDocument(n *yaml.Node) bool {
+	if n.Kind == 0 {
+		return true
+	}
+	if n.Kind == yaml.DocumentNode {
+		if len(n.Content) == 0 {
+			return true
+		}
+		c := n.Content[0]
+		return c.Kind == yaml.ScalarNode && c.Tag == "!!null"
+	}
+	return false
 }

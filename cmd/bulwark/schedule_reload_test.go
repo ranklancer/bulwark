@@ -6,9 +6,12 @@ import (
 	"io"
 	"log/slog"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/scheduler"
 )
@@ -30,11 +33,11 @@ func TestReloadSchedule(t *testing.T) {
 		}
 		switch eff {
 		case 0:
-			reloadSchedule(noSched, f, &act, set, logger)
+			reloadSchedule(&sync.Mutex{}, func() *config.Config { return noSched }, f, &act, set, logger)
 		case 1:
-			reloadSchedule(cronCfg, f, &act, set, logger)
+			reloadSchedule(&sync.Mutex{}, func() *config.Config { return cronCfg }, f, &act, set, logger)
 		case 2:
-			reloadSchedule(intervalCfg, f, &act, set, logger)
+			reloadSchedule(&sync.Mutex{}, func() *config.Config { return intervalCfg }, f, &act, set, logger)
 		}
 		return calls, act
 	}
@@ -91,5 +94,58 @@ func TestNewLoggerWithOverrides_AppliesDashboardLogging(t *testing.T) {
 	out := buf.String()
 	if strings.Contains(out, "hidden") || !strings.Contains(out, `"msg":"shown"`) {
 		t.Fatalf("override not applied (want error level + json), got %q", out)
+	}
+}
+
+// A dashboard schedule.check is applied at startup (restart), not only on
+// hot-reload, unless an explicit flag wins.
+func TestResolveStartupSchedule_AppliesDashboardCheck(t *testing.T) {
+	cs, err := configstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.PatchSection("schedule", []byte(`{"check":"0 5 * * *"}`), json.Unmarshal); err != nil {
+		t.Fatal(err)
+	}
+	loaded := loadCfg(t, "docker:\n  host: unix:///x.sock\n")
+	def := scheduleFlags{interval: 6 * time.Hour}
+	if cron, _ := resolveStartupSchedule(loaded, cs, def); cron != "0 5 * * *" {
+		t.Errorf("cron = %q, want dashboard value", cron)
+	}
+	if cron, _ := resolveStartupSchedule(loaded, nil, def); cron != "" {
+		t.Errorf("without configstore cron = %q, want none", cron)
+	}
+	if cron, _ := resolveStartupSchedule(loaded, cs, scheduleFlags{cronSet: true, cron: "0 3 * * *", interval: time.Hour}); cron != "0 3 * * *" {
+		t.Errorf("--cron must beat dashboard, got %q", cron)
+	}
+}
+
+// ReloadConfig is called concurrently by HTTP handlers; hammer it under -race.
+func TestReloadSchedule_ConcurrentRace(t *testing.T) {
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	cfgs := []*config.Config{
+		loadCfg(t, "schedule:\n  check: \"0 4 * * *\"\n"),
+		loadCfg(t, "schedule:\n  check: \"0 5 * * *\"\n"),
+		loadCfg(t, "schedule:\n  check: \"0 6 * * *\"\n"),
+	}
+	var mu sync.Mutex
+	f := scheduleFlags{}
+	act := activeSchedule{cron: "0 3 * * *", interval: 6 * time.Hour}
+	var calls atomic.Int64
+	set := func(*scheduler.CronSchedule) { calls.Add(1) }
+	var wg sync.WaitGroup
+	for g := 0; g < 16; g++ {
+		wg.Add(1)
+		go func(g int) {
+			defer wg.Done()
+			for i := 0; i < 50; i++ {
+				c := cfgs[(g+i)%len(cfgs)]
+				reloadSchedule(&mu, func() *config.Config { return c }, f, &act, set, logger)
+			}
+		}(g)
+	}
+	wg.Wait()
+	if calls.Load() == 0 {
+		t.Fatal("SetCron never called")
 	}
 }

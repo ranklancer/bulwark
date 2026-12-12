@@ -116,11 +116,19 @@ Flags:`)
 		return errors.New("run: unexpected positional arguments")
 	}
 
+	if err := checkHealthTimeoutFlag(*healthTimeout); err != nil {
+		return fmt.Errorf("run: %w", err)
+	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: levelFor(*verbose)}))
 
 	// --- Config + classifier --------------------------------------------
 	var loaded *config.Config
-	var schedFlags scheduleFlags
+	// Raw flag state, captured unconditionally: ReloadConfig must resolve the
+	// schedule with the same inputs as startup, with or without --config.
+	schedFlags := scheduleFlags{
+		cronSet: flagPassed(fs, "cron"), intervalSet: flagPassed(fs, "scan-interval"),
+		cron: *scanCron, interval: *scanInterval,
+	}
 	cfg := classifier.DefaultConfig()
 	if *configPath != "" {
 		c, err := config.Load(*configPath)
@@ -141,13 +149,6 @@ Flags:`)
 		if !flagPassed(fs, "diun-token") && loaded.API.DIUN.Token != "" {
 			*diunToken = loaded.API.DIUN.Token
 		}
-		// Config.Load already validated the schedule values. Remember the raw
-		// flag state: ReloadConfig must resolve with the same inputs.
-		schedFlags = scheduleFlags{
-			cronSet: flagPassed(fs, "cron"), intervalSet: flagPassed(fs, "scan-interval"),
-			cron: *scanCron, interval: *scanInterval,
-		}
-		*scanCron, *scanInterval = resolveSchedule(loaded, flagPassed(fs, "cron"), flagPassed(fs, "scan-interval"), *scanCron, *scanInterval)
 		if !flagPassed(fs, "dedup-ttl") && loaded.API.DIUN.DedupTTL != "" {
 			if d, err := time.ParseDuration(loaded.API.DIUN.DedupTTL); err == nil {
 				*dedupTTL = d
@@ -228,6 +229,10 @@ Flags:`)
 			logger = newLoggerWithOverrides(stderr, loaded, cs, *verbose)
 		}
 	}
+	// Resolve the startup schedule from the file config merged with the
+	// dashboard override (same as the logger above), so a restart applies the
+	// dashboard schedule.check and the "needs a restart" warning is true.
+	*scanCron, *scanInterval = resolveStartupSchedule(loaded, configStore, schedFlags)
 	notifierRegistry, err := notifier.NewRegistry(notifiers, configStore, logger, 30*time.Second)
 	if err != nil {
 		return fmt.Errorf("run: build notifier registry: %w", err)
@@ -298,9 +303,11 @@ Flags:`)
 				HealthTimeout: *healthTimeout,
 				MountTable:    mountTable,
 			}
-			if hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"), false); err == nil {
-				hs.applyTo(upd)
+			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"), false)
+			if err != nil {
+				return fmt.Errorf("run: health settings: %w", err)
 			}
+			hs.applyTo(upd)
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {
@@ -526,9 +533,10 @@ Flags:`)
 	// without docker doesn't build a scheduler, so the variable stays
 	// nil and reload is silently a no-op for the schedule section.
 	var schedulerSetCron func(*scheduler.CronSchedule)
-	// activeSched is the schedule the scheduler was started with; only
-	// ReloadConfig (serialised by the API handler) mutates it afterwards.
+	// activeSched is the schedule the scheduler was started with; ReloadConfig
+	// (called concurrently from HTTP handlers) mutates it under schedMu.
 	var activeSched activeSchedule
+	var schedMu sync.Mutex
 
 	// Cache one host-detection pass for the daemon's lifetime. Probes
 	// are cheap but deterministic across the run is nicer for the
@@ -564,8 +572,9 @@ Flags:`)
 			if schedulerSetCron == nil || configStore == nil {
 				return
 			}
-			effective := loaded.WithUISettings(configStore.Settings().ToUISettings())
-			reloadSchedule(effective, schedFlags, &activeSched, schedulerSetCron, logger)
+			reloadSchedule(&schedMu, func() *config.Config {
+				return loaded.WithUISettings(configStore.Settings().ToUISettings())
+			}, schedFlags, &activeSched, schedulerSetCron, logger)
 		},
 	}
 	srv := api.NewServer(*listen, diun, state, api.DefaultRateLimiter(), metrics, logger)
@@ -788,6 +797,18 @@ func resolveSchedule(cfg *config.Config, cronFlagSet, intervalFlagSet bool, cron
 	return cron, interval
 }
 
+// resolveStartupSchedule resolves the schedule the daemon starts with from the
+// raw flag state, the file config and the dashboard (configstore) override.
+func resolveStartupSchedule(loaded *config.Config, cs *configstore.Store, f scheduleFlags) (string, time.Duration) {
+	if loaded == nil {
+		return f.cron, f.interval
+	}
+	if cs != nil {
+		loaded = loaded.WithUISettings(cs.Settings().ToUISettings())
+	}
+	return resolveSchedule(loaded, f.cronSet, f.intervalSet, f.cron, f.interval)
+}
+
 // scheduleFlags is the command-line schedule state captured at startup, so a
 // config reload resolves precedence with the same inputs as startup.
 type scheduleFlags struct {
@@ -808,7 +829,13 @@ type activeSchedule struct {
 // scheduler can swap one cron expression for another at runtime but cannot
 // switch between cron and interval mode (SetCron(nil) stops the loop), so such
 // a change is refused with a warning and the startup schedule is kept.
-func reloadSchedule(eff *config.Config, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
+//
+// mu is held across read-settings -> resolve -> SetCron so concurrent reloads
+// (net/http handlers) neither race on active nor apply a stale snapshot last.
+func reloadSchedule(mu *sync.Mutex, effective func() *config.Config, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
+	mu.Lock()
+	defer mu.Unlock()
+	eff := effective()
 	cron, interval := resolveSchedule(eff, f.cronSet, f.intervalSet, f.cron, f.interval)
 	if cron == active.cron && (cron != "" || interval == active.interval) {
 		return
@@ -858,7 +885,7 @@ func (h healthResolved) applyTo(u *updater.Updater) {
 func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet, uiTimeoutSet bool) (healthResolved, error) {
 	out := healthResolved{HealthSettings: config.HealthSettings{Timeout: flagTimeout}}
 	if effective == nil {
-		return out, nil
+		return out, config.CheckHealthCombination(out.HealthSettings)
 	}
 	hs, err := effective.HealthSettings()
 	if err != nil {
@@ -869,6 +896,20 @@ func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet,
 		timeout = hs.Timeout
 	}
 	hs.Timeout = timeout
+	// Cross-check the FINAL values: the flag, the file and the dashboard are
+	// each validated alone, but only the merged result is what runs.
+	if err := config.CheckHealthCombination(hs); err != nil {
+		return out, err
+	}
 	out.HealthSettings = hs
 	return out, nil
+}
+
+// checkHealthTimeoutFlag bounds --health-timeout like health.timeout and
+// bulwark.health.timeout, so an unbounded flag cannot stall the scan loop.
+func checkHealthTimeoutFlag(d time.Duration) error {
+	if d < config.MinHealthTimeout || d > config.MaxHealthTimeout {
+		return fmt.Errorf("--health-timeout %s must be between %s and %s", d, config.MinHealthTimeout, config.MaxHealthTimeout)
+	}
+	return nil
 }

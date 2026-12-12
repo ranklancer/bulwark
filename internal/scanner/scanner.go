@@ -150,6 +150,12 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	// auto-applied, risk forced to at least REVIEW) but scanning continues so
 	// update and security notifications still fire.
 	r.LabelProblems = overrides.Problems
+	if reason := s.matchExclusion(c); reason != "" {
+		// Excluded containers never warn: nothing will be applied to them.
+		r.Skipped = true
+		r.SkipReason = reason
+		return r
+	}
 	if len(overrides.Problems) > 0 {
 		lg := s.Logger
 		if lg == nil {
@@ -157,11 +163,6 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		}
 		lg.Warn("scan: unusable bulwark label(s); container held from auto-apply until fixed",
 			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
-	}
-	if reason := s.matchExclusion(c); reason != "" {
-		r.Skipped = true
-		r.SkipReason = reason
-		return r
 	}
 
 	ref, err := registry.Parse(c.Image)

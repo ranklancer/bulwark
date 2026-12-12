@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"io/fs"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -12,9 +13,9 @@ import (
 	"gopkg.in/yaml.v3"
 )
 
-var yamlFence = regexp.MustCompile("(?s)```yaml\\n(.*?)```")
+var yamlFence = regexp.MustCompile("(?s)```ya?ml\\n(.*?)```")
 
-// TestDocsYAMLBlocksLoad runs every ```yaml block in README.md and docs/*.md
+// TestDocsYAMLBlocksLoad runs every ```yaml block in README.md and docs/**/*.md (```yaml and ```yml)
 // that looks like a bulwark config through Load, so documentation cannot drift
 // from the strict schema.
 //
@@ -34,11 +35,15 @@ func TestDocsYAMLBlocksLoad(t *testing.T) {
 		}
 	}
 	files := []string{"../../README.md"}
-	more, err := filepath.Glob("../../docs/*.md")
+	err := filepath.WalkDir("../../docs", func(p string, d fs.DirEntry, err error) error {
+		if err == nil && !d.IsDir() && strings.HasSuffix(p, ".md") {
+			files = append(files, p)
+		}
+		return err
+	})
 	if err != nil {
 		t.Fatal(err)
 	}
-	files = append(files, more...)
 
 	checked := 0
 	for _, f := range files {
@@ -52,8 +57,20 @@ func TestDocsYAMLBlocksLoad(t *testing.T) {
 				continue
 			}
 			var doc map[string]any
-			if yaml.Unmarshal([]byte(block), &doc) != nil || len(doc) == 0 {
-				continue // not a mapping (or not parseable): not a config
+			name := filepath.Base(f) + "#" + fmt.Sprint(i)
+			if err := yaml.Unmarshal([]byte(block), &doc); err != nil {
+				// Unparseable: only acceptable when it is clearly not a
+				// bulwark config (no bulwark top-level key at line start).
+				for k := range top {
+					if regexp.MustCompile("(?m)^" + regexp.QuoteMeta(k) + ":").MatchString(block) {
+						t.Errorf("%s: block has bulwark key %q but is not valid YAML: %v", name, k, err)
+						break
+					}
+				}
+				continue
+			}
+			if len(doc) == 0 {
+				continue // not a mapping: not a config
 			}
 			known, unknown := 0, 0
 			for k := range doc {
@@ -63,7 +80,6 @@ func TestDocsYAMLBlocksLoad(t *testing.T) {
 					unknown++
 				}
 			}
-			name := filepath.Base(f) + "#" + fmt.Sprint(i)
 			switch {
 			case known == 0:
 				continue // compose file / unrelated YAML

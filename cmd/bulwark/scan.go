@@ -89,6 +89,9 @@ Flags:`)
 		return errors.New("scan: unexpected positional arguments")
 	}
 
+	if err := checkHealthTimeoutFlag(*healthTimeout); err != nil {
+		return fmt.Errorf("scan: %w", err)
+	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: levelFor(*verbose)}))
 
 	// --- Wire up the classifier from config ----------------------------------
@@ -205,9 +208,11 @@ Flags:`)
 				Logger:        logger,
 				HealthTimeout: *healthTimeout,
 			}
-			if hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"), false); err == nil {
-				hs.applyTo(upd)
+			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"), false)
+			if err != nil {
+				return fmt.Errorf("scan: health settings: %w", err)
 			}
+			hs.applyTo(upd)
 			// verify-before-pull (the verify-before-pull design): --apply must respect the same trust
 			// gate the daemon uses; without this, scan --apply would silently
 			// pull unverified images.

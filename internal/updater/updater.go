@@ -190,6 +190,14 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	}
 	res := Result{NewImage: targetImage}
 
+	// A per-container bulwark.health.timeout that cannot succeed under the
+	// daemon's health interval/threshold/grace would guarantee a rollback
+	// after the pull and recreate. Refuse up front, before any side effect.
+	if err := u.checkHealthTimeoutOverride(opts.HealthTimeout); err != nil {
+		res.Err = err
+		return res
+	}
+
 	// --- 2. Inspect first (we need OldImage for the pre-update hook) ------
 	insp, err := u.Docker.InspectContainer(ctx, containerID)
 	if err != nil {
@@ -504,6 +512,33 @@ func (u *Updater) rollbackPreserved(ctx context.Context, oldID, originalName, pr
 // what most homelab containers actually configure.
 func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride time.Duration) (bool, docker.HealthStatus, error) {
 	return u.waitForHealthyWithTimeout(ctx, id, graceOverride, 0)
+}
+
+// checkHealthTimeoutOverride validates a per-apply timeout (the label) against
+// the updater's effective polling settings; 0 (no override) is always fine.
+func (u *Updater) checkHealthTimeoutOverride(timeout time.Duration) error {
+	if timeout <= 0 {
+		return nil
+	}
+	interval := u.HealthInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	threshold := u.HealthThreshold
+	if threshold <= 0 {
+		threshold = 1
+	}
+	grace := u.StartupGrace
+	if grace <= 0 {
+		grace = 5 * time.Second
+	}
+	if need := time.Duration(threshold) * interval; timeout <= need {
+		return fmt.Errorf("bulwark.health.timeout %s is not longer than health.threshold (%d) * health.interval (%s) = %s; refusing to update (it would always roll back)", timeout, threshold, interval, need)
+	}
+	if timeout <= grace {
+		return fmt.Errorf("bulwark.health.timeout %s is not longer than the startup grace %s; refusing to update (it would always roll back)", timeout, grace)
+	}
+	return nil
 }
 
 // waitForHealthyWithTimeout is waitForHealthy with an optional per-apply
