@@ -20,9 +20,8 @@ substitute your real hostname in your *own* untracked files.
 >   OR bind to a private LAN address that no untrusted network can reach.
 > - Configure `api.auth.type: forward-proxy` (Authelia/Authentik) or at
 >   minimum `bearer` with a strong shared secret.
-> - Enable the per-IP rate limiter (on by default; see
->   `api.rate_limit_per_minute`) so a leaked bearer can't be used to
->   hammer the daemon.
+> - Leave the built-in per-IP rate limiter on (it is always enabled and not
+>   configurable) so a leaked bearer can't be used to hammer the daemon.
 > - Run Bulwark with `cap_drop: ALL` and `no-new-privileges:true` so a
 >   process compromise doesn't escape its own container.
 >

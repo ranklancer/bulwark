@@ -7,11 +7,8 @@ import (
 
 // CaptureConfig configures the digest pinning digest-pin capture layer (the digest-pin capture design §8.2).
 type CaptureConfig struct {
-	RequireIndex    bool   `yaml:"require_index"`     // multi-arch pins must be index digests
-	Lockfile        string `yaml:"lockfile"`          // pins.json name under --data-dir
-	ComposePinStyle string `yaml:"compose_pin_style"` // inline | lockfile-only (an internal note: inline authoritative)
+	ComposePinStyle string `yaml:"compose_pin_style"` // inline (default); lockfile-only is not implemented yet
 	BackupDir       string `yaml:"backup_dir"`        // default <data-dir>/pin-backups
-	Apply           bool   `yaml:"apply"`             // dry-run by default; CLI --apply overrides per run
 }
 
 // SourceConfig declares one container-management backend to capture from. Only
@@ -46,9 +43,11 @@ type SourceConfig struct {
 // validateCapture checks the capture/sources block. No-op when unset.
 func (c *Config) validateCapture() error {
 	switch strings.ToLower(strings.TrimSpace(c.Capture.ComposePinStyle)) {
-	case "", "inline", "lockfile-only":
+	case "", "inline":
+	case "lockfile-only":
+		return fmt.Errorf("capture.compose_pin_style %q is not implemented yet (only inline is); remove it from the config", c.Capture.ComposePinStyle)
 	default:
-		return fmt.Errorf("capture.compose_pin_style %q is not inline|lockfile-only", c.Capture.ComposePinStyle)
+		return fmt.Errorf("capture.compose_pin_style %q is not inline", c.Capture.ComposePinStyle)
 	}
 	seen := map[string]bool{}
 	for i, src := range c.Sources {

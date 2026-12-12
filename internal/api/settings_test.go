@@ -191,3 +191,115 @@ func TestStateAPI_PatchSettingsTriggersReload(t *testing.T) {
 		t.Errorf("ReloadConfig called %d times, want 1", called)
 	}
 }
+
+func patchSection(t *testing.T, h *StateHandler, section, body string) (int, string) {
+	t.Helper()
+	srv := newStateServer(t, h)
+	req, _ := http.NewRequest("PATCH", srv.URL+"/api/v1/config/"+section, strings.NewReader(body))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Origin", srv.URL)
+	resp, err := srv.Client().Do(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer resp.Body.Close()
+	raw, _ := io.ReadAll(resp.Body)
+	return resp.StatusCode, string(raw)
+}
+
+// Strict PATCH: an unknown field is a 400 (not silently dropped) and nothing
+// is persisted.
+func TestStateAPI_PatchSettings_UnknownField400(t *testing.T) {
+	h, cs := newStateHandlerWithConfigStore(t)
+	code, body := patchSection(t, h, "health", `{"timeoutt":"90s"}`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "timeoutt") {
+		t.Fatalf("status=%d body=%s, want 400 naming the field", code, body)
+	}
+	if cs.Settings().Health != nil {
+		t.Errorf("rejected patch was persisted: %+v", cs.Settings().Health)
+	}
+}
+
+// Values are validated against the merged effective config with the same
+// validators as config.Load; a failure persists nothing.
+func TestStateAPI_PatchSettings_InvalidValueNotPersisted(t *testing.T) {
+	for _, c := range []struct{ section, body string }{
+		{"health", `{"timeout":"soon"}`},
+		{"health", `{"timeout":"500h"}`},
+		{"health", `{"threshold":100}`}, // 100 * 2s >= 60s timeout
+		{"schedule", `{"check":"not a cron"}`},
+	} {
+		h, cs := newStateHandlerWithConfigStore(t)
+		code, body := patchSection(t, h, c.section, c.body)
+		if code != http.StatusBadRequest {
+			t.Errorf("%s %s: status=%d body=%s, want 400", c.section, c.body, code, body)
+		}
+		s := cs.Settings()
+		if s.Health != nil || s.Schedule != nil {
+			t.Errorf("%s %s: invalid patch persisted: %+v", c.section, c.body, s)
+		}
+	}
+}
+
+// A file scan_interval owns the schedule; a dashboard cron is refused with a
+// message that says where the interval comes from.
+func TestStateAPI_PatchSchedule_FileScanIntervalExplained(t *testing.T) {
+	h, cs := newStateHandlerWithConfigStore(t)
+	c := config.Defaults()
+	c.Schedule.ScanInterval = "1h"
+	h.LoadedConfig = c
+	code, body := patchSection(t, h, "schedule", `{"check":"0 3 * * *"}`)
+	if code != http.StatusBadRequest || !strings.Contains(body, "scan_interval in the config file") {
+		t.Fatalf("status=%d body=%s, want 400 naming the config-file scan_interval", code, body)
+	}
+	if cs.Settings().Schedule != nil {
+		t.Errorf("rejected patch persisted: %+v", cs.Settings().Schedule)
+	}
+}
+
+func TestStateAPI_PinnedSettings(t *testing.T) {
+	h, _ := newStateHandlerWithConfigStore(t)
+	h.PinnedSettings = []PinnedSetting{{Field: "health.timeout", Flag: "--health-timeout"}}
+	srv := newStateServer(t, h)
+
+	resp, err := srv.Client().Get(srv.URL + "/api/v1/config/settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got settingsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(got.Pinned) != 1 || got.Pinned[0].Flag != "--health-timeout" {
+		t.Fatalf("pinned = %+v", got.Pinned)
+	}
+
+	patch := func(section, body string) settingsResponse {
+		req, _ := http.NewRequest(http.MethodPatch, srv.URL+"/api/v1/config/"+section, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		r, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("PATCH %s status = %d", section, r.StatusCode)
+		}
+		var out settingsResponse
+		if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	out := patch("health", `{"timeout":"90s"}`)
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "--health-timeout") {
+		t.Errorf("warnings = %v, want one naming --health-timeout", out.Warnings)
+	}
+	if out.Settings.Health == nil || out.Settings.Health.Timeout == nil || *out.Settings.Health.Timeout != "90s" {
+		t.Errorf("pinned patch not stored: %+v", out.Settings.Health)
+	}
+	if out := patch("health", `{"interval":"5s"}`); len(out.Warnings) != 0 {
+		t.Errorf("unpinned field warned: %v", out.Warnings)
+	}
+}

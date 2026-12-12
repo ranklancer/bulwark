@@ -113,3 +113,34 @@ func TestStateAPI_ContainerSettings_503WhenStoreNil(t *testing.T) {
 		t.Errorf("unexpected 200; route should not be mounted without configstore")
 	}
 }
+
+// An unknown field (typo) is a 400 and must not erase the existing override.
+func TestStateAPI_PutContainerSettings_UnknownFieldRejected(t *testing.T) {
+	cs, err := configstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := &StateHandler{Store: stateFixture(t), Auth: AnonymousAuth{}, ConfigStore: cs}
+	srv := newStateServer(t, h)
+	put := func(body string) int {
+		req, _ := http.NewRequest("PUT", srv.URL+"/api/v1/containers/sonarr/settings", strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		req.Header.Set("Origin", srv.URL)
+		resp, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer resp.Body.Close()
+		return resp.StatusCode
+	}
+	if c := put(`{"snapshot_dataset":"tank/sonarr"}`); c != http.StatusOK {
+		t.Fatalf("seed status = %d", c)
+	}
+	if c := put(`{"snapshot_datasett":"tank/other"}`); c != http.StatusBadRequest {
+		t.Fatalf("typo status = %d, want 400", c)
+	}
+	got, _ := cs.ContainerOverride("sonarr")
+	if got.SnapshotDataset == nil || *got.SnapshotDataset != "tank/sonarr" {
+		t.Errorf("override changed by rejected PUT: %+v", got)
+	}
+}

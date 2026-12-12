@@ -59,8 +59,9 @@ rejected until their adapter ships.
 The digest pinning first batch pins only **unambiguous** images:
 
 - a **public registry** reference,
-- that resolves to a **multi-arch index** (or is explicitly marked single-arch
-  via `bulwark.pin.require-index=false`),
+- that resolves to a **multi-arch index** (single-arch refs are skipped unless
+  you pass `--require-index=false` on that capture/reconcile run; there is no
+  per-container label for this),
 - pinned to a **concrete tag** (not `:latest`, not untagged).
 
 **Deferred to the full-fleet sweep** (the full-fleet sweep), surfaced as `skip` with a reason:
