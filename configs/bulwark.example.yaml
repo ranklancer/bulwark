@@ -85,8 +85,12 @@ classification:
   # Maximum length of the release-notes excerpt embedded in notifications.
   changelog_max_chars: 500
 
-# Filesystem-level snapshot integration. Backends: zfs, btrfs, lvm, restic,
-# volume (Docker volume export), or "none" to disable.
+# Filesystem-level snapshot integration. Backends: zfs, btrfs, restic,
+# proxmox, or "none" to disable.
+# Container requirements: zfs needs `--device /dev/zfs` plus `zfs allow`
+# delegation for bulwark's uid (or run as root). btrfs needs the subvolumes
+# bind-mounted at the same path and permission to snapshot them. bulwark
+# probes the tool at startup and refuses --apply if it cannot run.
 snapshots:
   backend: none
   # Secure-by-default guard: `bulwark run --apply` REFUSES to start when no

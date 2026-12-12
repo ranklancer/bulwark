@@ -170,12 +170,19 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 				continue
 			}
 		}
-		switch {
-		case plan.Dataset != "":
-			opts.SnapshotTarget = plan.Dataset
-			opts.SnapshotLabel = r.Container.Name
-		case plan.Auto:
-			opts.SnapshotAutoInfer = true
+		// A container that asks for a snapshot is never applied without one:
+		// resolve the target (explicit or inferred) or hold for review.
+		target, hold := resolveSnapshotTarget(ctx, plan, u, r.Container.ID)
+		if hold != "" {
+			detail := "snapshot hold: " + hold
+			logger.Warn("apply: held, snapshot wanted but no target", "container", r.Container.Name, "image", r.Container.Image, "reason", hold)
+			st.Audit(store.AuditEvent{Action: store.ActionApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
+			bus.Publish(api.Event{Type: api.EventApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
+			out[r.Container.Name] = applyOutcome{Blocked: true, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+			continue
+		}
+		if target != "" {
+			opts.SnapshotTarget = target
 			opts.SnapshotLabel = r.Container.Name
 		}
 		opts.PreUpdateHook, opts.PostUpdateHook, opts.RollbackHook = resolveHooks(r)
