@@ -6,6 +6,8 @@ on:
   push:
     branches: [main]
   pull_request:
+  schedule:
+    - cron: "41 4 * * 1"  # weekly all-refs sweep
   workflow_dispatch:
 
 permissions: {}
@@ -41,13 +43,28 @@ jobs:
 
       - name: Scan full history of the ref under test
         # --redact keeps secret VALUES out of CI logs; --exit-code 1 fails the build on any finding.
-        # --log-opts=HEAD scopes the scan to every commit reachable from the
-        # commit under test (the PR merge commit, or the main commit). Without
-        # it gitleaks runs `git log --all` over every fetched branch, so one
+        # On push/PR the scan covers every commit reachable from the commit
+        # under test (the PR merge commit, or the main commit), not other
+        # fetched branches: gitleaks' default is `git log --all`, so one
         # unrelated branch with a finding turned main and every PR red.
-        # Full reachable history (not just base..head, as gitleaks-action
-        # does) keeps re-checking main's history with the current rules.
-        run: gitleaks detect --source . --log-opts=HEAD --redact --verbose --exit-code 1 --report-format sarif --report-path gitleaks.sarif
+        # Full reachable history (not gitleaks-action's base..head range)
+        # re-checks main's history with the current rules on every run.
+        #   --text                 a PR's .gitattributes `-diff` or binary
+        #                          content cannot hide a secret from git log
+        #   --diff-merges=remerge  secrets added while resolving a merge
+        #                          ("evil merge") are scanned too
+        # The weekly schedule keeps the old all-refs sweep, so a secret on a
+        # branch that never opens a PR still raises an alert.
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+        run: |
+          set -euo pipefail
+          if [ "$EVENT_NAME" = "schedule" ]; then
+            scope="--text --diff-merges=remerge --all"
+          else
+            scope="--text --diff-merges=remerge HEAD"
+          fi
+          gitleaks detect --source . --log-opts="$scope" --redact --verbose --exit-code 1 --report-format sarif --report-path gitleaks.sarif
 
       - name: Upload SARIF report
         if: always()

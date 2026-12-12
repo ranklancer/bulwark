@@ -107,9 +107,10 @@ jobs:
             export PATH="$HOME/.local/bin:$PATH"
           fi
           command -v gitleaks >/dev/null 2>&1 || { echo "::error::gitleaks not installed" >&2; exit 1; }
-          # --log-opts=HEAD: only history reachable from the commit under test,
-          # never other fetched branches (gitleaks defaults to `git log --all`).
-          set +e; gitleaks detect --no-banner --redact --exit-code 1 --source . --log-opts=HEAD; rc=$?; set -e
+          # Only history reachable from the commit under test, never other
+          # fetched branches (gitleaks defaults to `git log --all`). --text and
+          # --diff-merges=remerge: see gitleaks.yml.
+          set +e; gitleaks detect --no-banner --redact --exit-code 1 --source . --log-opts="--text --diff-merges=remerge HEAD"; rc=$?; set -e
           case "$rc" in
             0) echo "gitleaks: 0 leaks found -- PASS" ;;
             1) echo "::error::gitleaks found leak(s)" >&2; exit 1 ;;
