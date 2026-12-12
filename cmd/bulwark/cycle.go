@@ -104,6 +104,10 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 	// Auto-apply qualifying updates BEFORE notifications. This lets us
 	// surface "Auto-updated" / "ROLLBACK" notifications instead of
 	// double-notifying ("update available" then "applied").
+	// considered: the containers the apply phase looked at this cycle (all
+	// of them, or the urgent-only subset outside the window). An approved
+	// one without an outcome was held and must keep notifying.
+	considered := map[string]bool{}
 	if cfg.Apply && cfg.Updater != nil {
 		// Maintenance-window gate: when configured, only mutate
 		// containers during a permitted window. Scans still run
@@ -124,7 +128,10 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				logger.Info("apply: outside maintenance window; applying security-urgent SAFE updates only (auto_apply_urgent_safe)",
 					"now", now().Format(time.RFC3339),
 					"urgent_safe", len(urgent))
-				applyResults = urgent
+				// Carry failed-held peers along (they never apply) so a
+				// held failed dependency still stack-skips its urgent
+				// dependents.
+				applyResults = withFailedHolds(urgent, results, cfg.Store, cfg.Gate)
 			} else {
 				res.ApplyGated = true
 				logger.Info("apply: outside maintenance window; skipping apply phase",
@@ -133,6 +140,9 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 				applyResults = nil
 			}
 		}
+		for _, r := range applyResults {
+			considered[r.Container.Name] = true
+		}
 		switch {
 		case applyResults == nil:
 			// gated — nothing to apply this cycle
@@ -140,7 +150,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 			// Dry-run: log what would be applied; produce synthetic
 			// success outcomes so the notification path renders the
 			// "Auto-updated" framing operators expect to inspect.
-			res.Applies = applyEligibleDryRun(applyResults, cfg.Store, logger)
+			res.Applies = applyEligibleDryRun(applyResults, cfg.Store, cfg.Gate, logger)
 		default:
 			res.Applies = applyEligibleUpdates(ctx, applyResults, cfg.Updater, cfg.Store, cfg.Events, logger, cfg.Gate, cfg.Metrics, cfg.SnapshotOverrides)
 		}
@@ -155,7 +165,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		// Approval decisions take priority — they silence forever, not just
 		// within the TTL window. We filter them out first so subsequent steps
 		// only see still-pending events.
-		afterApproval, approvalSilenced := filterByApproval(cfg.Store, allEvents, logger)
+		afterApproval, approvalSilenced := filterByApproval(cfg.Store, allEvents, res.Applies, considered, logger)
 		res.ApprovalSilenced = approvalSilenced
 
 		afterDedup, dedupSilenced := filterByDedup(cfg.Store, afterApproval, res.FinishedAt, cfg.DedupTTL, logger)
