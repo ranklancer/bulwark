@@ -90,8 +90,8 @@ cover:
 # gate-full yet:
 #   - vuln: clean on the go.mod toolchain (go1.26.12) with brotli >= v1.2.7;
 #           making the `govulncheck` job required is a maintainer decision.
-#   - sec : gosec findings in the capture/store/registry security paths
-#           need triage (fix or #nosec rationale). See internal engineering notes.
+#   - sec : clean since U02 (each finding fixed or #nosec with a reason);
+#           making the `gosec` job required is a maintainer decision.
 gate-full: gate lint cover
 
 bench: ## run a hardening tier perf baselines (verify gate / registry parse / cve assess)

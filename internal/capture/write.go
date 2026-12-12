@@ -79,10 +79,10 @@ func (s *ComposeSource) backup(path string, data []byte) (string, error) {
 		return "", fmt.Errorf("capture: backup dir %s: %w", bdir, err)
 	}
 	bpath := filepath.Join(bdir, time.Now().UTC().Format("20060102T150405Z")+"-"+filepath.Base(path))
-	// #nosec G703 -- bpath is confined above: bdir is checked to sit strictly
-	// inside the operator-configured backup root, and the file name is a
-	// timestamp plus filepath.Base of the compose path (one component, no
-	// separators).
+	// #nosec G703 -- bpath is confined above: bdir is checked (lexically) to
+	// sit strictly inside the backup root (BackupDir, or the directory beside
+	// the operator-configured compose file), and the file name is a timestamp
+	// plus filepath.Base of the compose path (one component, no separators).
 	if err := os.WriteFile(bpath, data, 0o600); err != nil {
 		return "", fmt.Errorf("capture: write backup %s: %w", bpath, err)
 	}
