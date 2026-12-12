@@ -67,6 +67,8 @@ func TestRedactArgs(t *testing.T) {
 			[]string{"rclone::azureblob,***:path"}},
 		{"rclone without closing colon", []string{"rclone::s3,secret_access_key=SEKRIT"},
 			[]string{"rclone::s3,***"}},
+		{"rclone named remote with doubled quote", []string{`rclone:r,secret_access_key="pa""ssWORDtail":b`},
+			[]string{"rclone:r,***:b"}},
 		{"query string token after &", []string{"https://example.com/c?a=1&token=QSECRET&sig=SIGSECRET"},
 			[]string{"https://example.com/c?a=1&token=***&sig=***"}},
 		{"-o option", []string{"-o", "s3.secret-key=ZZZ", "-o", "s3.region=x"},
@@ -123,6 +125,14 @@ func TestScrubRemovesEchoedRcloneSecret(t *testing.T) {
 	got := scrub(`rclone: auth failed with key ab,cd:ef-SEKRIT`, secrets)
 	if strings.Contains(got, "SEKRIT") {
 		t.Errorf("echoed rclone secret survived: %q", got)
+	}
+}
+
+func TestScrubCatchesGoQuotedEcho(t *testing.T) {
+	_, secrets := redactArgs([]string{`rclone::sftp,host=h,user=u,pass=Back\slashPW:p`})
+	got := scrub(`Failed to create file system for "sftp,host=h,user=u,pass=Back\\slashPW:p"`, secrets)
+	if strings.Contains(got, "slashPW") {
+		t.Errorf("Go-quoted echo of the secret survived: %q", got)
 	}
 }
 

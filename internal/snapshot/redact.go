@@ -32,17 +32,17 @@ var wholeAssign = regexp.MustCompile(`(?s)^(-{0,2}[A-Za-z_][A-Za-z0-9_.\-]*)=(.*
 // an unquoted one ends at ',', ':', '&', ';' or whitespace.
 var innerAssign = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.\-]*)=("[^"]*"|'[^']*'|[^,:&;\s]*)`)
 
-// rcloneOnTheFly matches the start of a restic rclone repository that uses an
-// rclone on-the-fly remote: rclone::backend,key=value,...:path.
-var rcloneOnTheFly = regexp.MustCompile(`rclone::[A-Za-z0-9_\-]+,`)
+// rcloneParams matches the start of a restic rclone repository whose remote
+// carries parameters: an on-the-fly remote (rclone::backend,key=value,...:path)
+// or a named remote with overrides (rclone:remote,key=value,...:path).
+var rcloneParams = regexp.MustCompile(`rclone:(?::[A-Za-z0-9_\-]+|[^:,\s]+),`)
 
-// redactRclone replaces the whole parameter list of an rclone on-the-fly
-// remote, up to the unquoted ':' that ends it, because rclone parameters carry
+// redactRclone replaces the whole parameter list of an rclone remote, up to the unquoted ':' that ends it, because rclone parameters carry
 // credentials under backend-specific names (secret_access_key, pass, sas_url)
 // and values may be quoted and contain ',' or ':'. It returns the redacted
 // argument and the removed parameter text, or ok=false if there is none.
 func redactRclone(a string) (string, string, bool) {
-	loc := rcloneOnTheFly.FindStringIndex(a)
+	loc := rcloneParams.FindStringIndex(a)
 	if loc == nil {
 		return a, "", false
 	}
@@ -185,9 +185,13 @@ func scrub(s string, secrets []string) string {
 	s = urlUserinfo.ReplaceAllString(s, "${1}"+redacted+"@")
 	sorted := make([]string, 0, len(secrets))
 	for _, v := range secrets {
-		if len(v) >= minBareSecret {
-			sorted = append(sorted, v)
+		if len(v) < minBareSecret {
+			continue
 		}
+		// Tools often echo values Go-quoted (rclone prints the remote with
+		// %q), which escapes '\' and '"'; scrub that form too.
+		q := strconv.Quote(v)
+		sorted = append(sorted, v, q[1:len(q)-1])
 	}
 	sort.Slice(sorted, func(i, j int) bool { return len(sorted[i]) > len(sorted[j]) })
 	for _, v := range sorted {
