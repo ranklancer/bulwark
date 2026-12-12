@@ -417,25 +417,24 @@ func (c *Config) markVerifyEnabledWritten(doc *yaml.Node) {
 // mappingValue returns the YAML node at the nested mapping keys in path, e.g.
 // ("verify", "enabled"), or nil when any key is missing.
 func mappingValue(n *yaml.Node, path ...string) *yaml.Node {
-	if n == nil {
-		return nil
-	}
-	if n.Kind == yaml.DocumentNode {
+	if n != nil && n.Kind == yaml.DocumentNode {
 		if len(n.Content) == 0 {
 			return nil
 		}
-		return mappingValue(n.Content[0], path...)
+		n = n.Content[0]
 	}
-	if len(path) == 0 {
-		return n
-	}
-	if n.Kind != yaml.MappingNode {
-		return nil
-	}
-	for i := 0; i+1 < len(n.Content); i += 2 {
-		if n.Content[i].Value == path[0] {
-			return mappingValue(n.Content[i+1], path[1:]...)
+	for _, key := range path {
+		if n == nil || n.Kind != yaml.MappingNode {
+			return nil
 		}
+		var next *yaml.Node
+		for i := 0; i+1 < len(n.Content); i += 2 {
+			if n.Content[i].Value == key {
+				next = n.Content[i+1]
+				break
+			}
+		}
+		n = next
 	}
-	return nil
+	return n
 }
