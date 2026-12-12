@@ -59,6 +59,7 @@ func buildImage(t *testing.T, tag, dockerfile string) {
 		t.Fatal(err)
 	}
 	dockerCLI(t, "build", "-q", "-t", tag, dir)
+	t.Cleanup(func() { _, _ = exec.Command("docker", "rmi", "-f", tag).CombinedOutput() })
 }
 
 // localRegistry starts registry:2 on a loopback port (the engine trusts

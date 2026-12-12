@@ -401,3 +401,14 @@ func TestNewCreateConfig_ArgsEscapedFollowsCmd(t *testing.T) {
 		t.Error("ArgsEscaped dropped although Cmd is user-set")
 	}
 }
+
+// bulwark.risk only ratchets risk up. An operator value equal to the old
+// image's must survive the recreate even if the new image drops it.
+func TestNewCreateConfig_KeepsRiskLabel(t *testing.T) {
+	insp := &ContainerInspect{Config: json.RawMessage(`{"Labels":{"bulwark.risk":"breaking","bulwark.hook.pre-update":"/x","version":"1"}}`)}
+	c, _ := buildCfg(t, insp, `{"Labels":{"bulwark.risk":"breaking","bulwark.hook.pre-update":"/x","version":"1"}}`)
+	labels := decode[map[string]string](t, c["Labels"])
+	if !reflect.DeepEqual(labels, map[string]string{"bulwark.risk": "breaking"}) {
+		t.Errorf("Labels = %v, want only bulwark.risk kept", labels)
+	}
+}

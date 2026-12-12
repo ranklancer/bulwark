@@ -373,7 +373,7 @@ func subtractImageDefaults(cfg, img, hostCfg map[string]json.RawMessage) error {
 	if err := subtractEnv(cfg, img); err != nil {
 		return err
 	}
-	if err := subtractMap(cfg, img, "Labels", true); err != nil {
+	if err := subtractLabels(cfg, img); err != nil {
 		return err
 	}
 	if err := subtractMap(cfg, img, "Volumes", false); err != nil {
@@ -422,6 +422,53 @@ func subtractEnv(cfg, img map[string]json.RawMessage) error {
 		return fmt.Errorf("docker: encode Config.Env: %w", err)
 	}
 	cfg["Env"] = b
+	return nil
+}
+
+// subtractLabels drops labels inherited from the old image, except
+// bulwark.risk: it only ever ratchets risk up, and an operator who set it to
+// the same value the old image bakes must not lose it when the new image
+// drops or lowers it. Keeping an image-baked one is the cautious direction.
+// Other image-baked bulwark.* labels are dropped here and again by
+// WithoutLabels (label trust, U10c).
+func subtractLabels(cfg, img map[string]json.RawMessage) error {
+	raw, hasRisk := cfg["Labels"], false
+	var labels map[string]json.RawMessage
+	if len(raw) > 0 && string(raw) != "null" {
+		if err := json.Unmarshal(raw, &labels); err != nil {
+			return fmt.Errorf("docker: decode Config.Labels: %w", err)
+		}
+	}
+	keep := map[string]json.RawMessage{}
+	for k, v := range labels {
+		if imageMayAsk(k) {
+			keep[k] = v
+			hasRisk = true
+		}
+	}
+	if err := subtractMap(cfg, img, "Labels", true); err != nil {
+		return err
+	}
+	if !hasRisk {
+		return nil
+	}
+	var out map[string]json.RawMessage
+	if r, ok := cfg["Labels"]; ok {
+		if err := json.Unmarshal(r, &out); err != nil {
+			return fmt.Errorf("docker: decode Config.Labels: %w", err)
+		}
+	}
+	if out == nil {
+		out = map[string]json.RawMessage{}
+	}
+	for k, v := range keep {
+		out[k] = v
+	}
+	b, err := json.Marshal(out)
+	if err != nil {
+		return fmt.Errorf("docker: encode Config.Labels: %w", err)
+	}
+	cfg["Labels"] = b
 	return nil
 }
 
