@@ -165,12 +165,14 @@ image is authorized with container labels — never silently:
 ```yaml
 labels:
   bulwark.verify.break-glass: "CVE-2026-1234 patched upstream, waiting on Trivy DB"
-  bulwark.verify.break-glass-expires: "2026-07-10T00:00:00Z"   # optional, RFC3339
+  bulwark.verify.break-glass-expires: "2026-07-10T00:00:00Z"   # required, RFC3339
 ```
 
-A non-empty reason is required. An expiry is optional but, once set, is
-fail-closed: a past or unparseable timestamp is **not** honored. Every honored
-override is stamped into the append-only audit log and counted in `/metrics`.
+A non-empty reason and an expiry are both required: a missing, past or
+unparseable expiry is **not** honored (fail-closed). Only labels the operator
+sets on the container count; a break-glass label baked into the image by its
+publisher is ignored. Every honored override is stamped into the append-only
+audit log and counted in `/metrics`.
 
 Full reference: **[`docs/verify-gate.md`](docs/verify-gate.md)**. The choice of
 a pinned cosign binary over an embedded library is recorded in
@@ -485,8 +487,10 @@ idempotent so a crash-and-restart never leaves state half-applied.
 ## Security posture
 
 - **Fail-closed by design.** An enabled verify axis that cannot be evaluated
-  blocks; an unset signature mode defaults to `block`; an invalid or expired
-  break-glass label is ignored rather than honored.
+  blocks; an unset signature mode defaults to `block`; a break-glass label
+  with no expiry, an invalid or expired one, or one baked into the image is
+  ignored rather than honored. Hooks run only from `hooks_root` (default
+  `/hooks`).
 - **Pinned, digest-verified tooling.** The signature axis refuses to trust an
   ambient `cosign`: both the expected version and the binary's `sha256` digest
   must be pinned in config before the axis will run.

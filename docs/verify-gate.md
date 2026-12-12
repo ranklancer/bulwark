@@ -122,8 +122,18 @@ blocked (for example, a vendor image that is not yet signed). It is set with
 container labels:
 
 - `bulwark.verify.break-glass` — a non-empty human reason. Required to activate.
-- `bulwark.verify.break-glass-expires` — optional RFC3339 timestamp. A past or
-  unparseable expiry is not honoured (fail-closed).
+- `bulwark.verify.break-glass-expires` — RFC3339 timestamp. Required: a
+  break-glass with no expiry, or with a past or unparseable one, is not
+  honoured (fail-closed), and a container carrying a break-glass with no or an
+  unparseable expiry is held from auto-apply until the label is fixed.
+
+Only the operator can grant break-glass. Docker copies an image's own `LABEL`s
+onto every container made from it, so the scanner compares each container's
+`bulwark.*` labels with its running image's labels and drops any the image
+supplied before the gate sees them. A label the operator set in compose (or
+with `docker run --label`) to a value that differs from the image's is kept. If
+the running image cannot be inspected, the container is held from auto-apply,
+because the source of its labels cannot be established.
 
 Break-glass is intentionally easy to set but never silent: every honoured
 override is written to the append-only audit log and counted in metrics.

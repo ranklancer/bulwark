@@ -76,15 +76,14 @@ type Runner interface {
 // is set to the directory containing the script (so scripts that source
 // adjacent helpers work as expected).
 //
-// HooksRoot, when non-empty, is the only directory tree from which scripts
-// will be executed. Any hook path outside (or escaping via symlink) is
-// rejected with ErrHookOutsideRoot. This is the defense against a
-// compromised compose file injecting a malicious path via the
-// `bulwark.hook.*` labels — the operator decides up-front "hooks live in
-// /etc/bulwark/hooks" and label-supplied paths can't escape it.
+// HooksRoot is the only directory tree from which scripts will be executed.
+// Any hook path outside it (or escaping via symlink) is rejected with
+// ErrHookOutsideRoot. This is the defense against a compromised compose file
+// injecting a malicious path via the `bulwark.hook.*` labels: the operator
+// decides up-front where hooks live and label-supplied paths can't escape it.
 //
-// Empty HooksRoot keeps current behavior (any path the daemon process can
-// execute) for backwards compatibility.
+// An empty HooksRoot means DefaultHooksRoot. There is no "any path" mode: a
+// hook can never name an arbitrary executable inside bulwark's container.
 type ExecRunner struct {
 	HooksRoot string
 }
@@ -93,6 +92,21 @@ type ExecRunner struct {
 // configured HooksRoot (or escapes via symlinks). Distinct from a generic
 // exec failure so callers can log it as a misconfiguration, not a hook bug.
 var ErrHookOutsideRoot = errors.New("hooks: path is outside the configured hooks_root")
+
+// DefaultHooksRoot is the hooks_root used when none is configured. It matches
+// the read-only hooks mount in the example compose file. If the directory does
+// not exist, every hook fails, and a failed pre-update hook aborts the update
+// (fail-closed).
+const DefaultHooksRoot = "/hooks"
+
+// Root returns the effective hooks root: HooksRoot, or DefaultHooksRoot when
+// it is empty.
+func (e ExecRunner) Root() string {
+	if e.HooksRoot == "" {
+		return DefaultHooksRoot
+	}
+	return e.HooksRoot
+}
 
 // MaxHookOutput is the upper bound on captured stdout+stderr per hook.
 // A misbehaving hook that prints megabytes shouldn't be able to OOM the
@@ -105,10 +119,8 @@ func (e ExecRunner) Run(ctx context.Context, path string, hctx Context, timeout 
 	if path == "" {
 		return nil, errors.New("hooks: empty path")
 	}
-	if e.HooksRoot != "" {
-		if err := pathInRoot(path, e.HooksRoot); err != nil {
-			return nil, err
-		}
+	if err := pathInRoot(path, e.Root()); err != nil {
+		return nil, err
 	}
 	if timeout == 0 {
 		timeout = 60 * time.Second

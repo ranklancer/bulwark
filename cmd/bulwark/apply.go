@@ -153,6 +153,23 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			override = overrides(r.Container.Name)
 		}
 		plan := configstore.ComputeEffectiveSnapshot(r.Container.Labels, override)
+		if plan.Dataset != "" {
+			// Last check before the target reaches zfs/btrfs/restic as an
+			// argument: the label parser and the configstore both validate,
+			// but a value stored before that validation existed must not
+			// slip through (argument injection, e.g. a leading "-").
+			if err := types.ValidateSnapshotTarget(plan.Dataset); err != nil {
+				detail := "snapshot target refused (" + plan.Reason + "): " + err.Error()
+				logger.Error("apply: refused", "container", r.Container.Name, "reason", detail)
+				st.Audit(store.AuditEvent{Action: store.ActionAppliedFailed, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
+				bus.Publish(api.Event{Type: api.EventApplyFailed, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
+				out[r.Container.Name] = applyOutcome{Err: fmt.Errorf("%s", detail), OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+				if project != "" {
+					failedStacks[project] = r.Container.Name
+				}
+				continue
+			}
+		}
 		switch {
 		case plan.Dataset != "":
 			opts.SnapshotTarget = plan.Dataset
@@ -161,14 +178,17 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			opts.SnapshotAutoInfer = true
 			opts.SnapshotLabel = r.Container.Name
 		}
-		// Pre/post/rollback hook paths from the container's labels.
-		// Empty paths disable the corresponding hook.
+		// Pre/post/rollback hook paths from the container's labels. These
+		// are operator-set only: the scanner drops bulwark.* labels baked
+		// into the image (docker.OperatorLabels), and the hook runner refuses
+		// any path outside hooks_root. Empty paths disable the hook.
 		opts.PreUpdateHook = r.Container.Labels["bulwark.hook.pre-update"]
 		opts.PostUpdateHook = r.Container.Labels["bulwark.hook.post-update"]
 		opts.RollbackHook = r.Container.Labels["bulwark.hook.rollback"]
 		// Per-container health wait (bulwark.health.timeout); 0 = daemon default.
 		opts.HealthTimeout = docker.ParseLabels(r.Container.Labels).HealthTimeout
-		// Forward labels so verify-before-pull honors a break-glass override.
+		// Forward labels so verify-before-pull honors a break-glass override
+		// (operator-set labels only; see the hook comment above).
 		opts.Labels = r.Container.Labels
 		logger.Info("apply: starting", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", opts.SnapshotTarget, "project", project)
 		// Pass the SAME digest-pinned target the trust gate above just verified

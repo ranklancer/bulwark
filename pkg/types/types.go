@@ -444,3 +444,32 @@ const (
 	MinHealthTimeout = time.Second
 	MaxHealthTimeout = time.Hour
 )
+
+// MaxSnapshotTargetLen bounds an operator-supplied snapshot target (a ZFS
+// dataset, Btrfs subvolume or restic path).
+const MaxSnapshotTargetLen = 256
+
+// ValidateSnapshotTarget rejects a snapshot target that a backend could
+// misread. The target is handed to an external tool (zfs, btrfs, restic) as
+// a positional argument, so a value starting with "-" would be parsed as an
+// option (argument injection); control characters have no place in a
+// dataset or path name either. Spaces are allowed: targets are passed via
+// exec, never a shell. Shared by the label parser and the
+// configstore override so every operator-controlled source is held to the
+// same rule, and re-checked by the apply pipeline before any backend runs.
+func ValidateSnapshotTarget(target string) error {
+	switch {
+	case target == "":
+		return fmt.Errorf("snapshot target is empty")
+	case len(target) > MaxSnapshotTargetLen:
+		return fmt.Errorf("snapshot target is too long (%d chars, max %d)", len(target), MaxSnapshotTargetLen)
+	case strings.HasPrefix(target, "-"):
+		return fmt.Errorf("snapshot target %q starts with '-' and would be read as an option", target)
+	}
+	for _, r := range target {
+		if r < 0x20 || r == 0x7f {
+			return fmt.Errorf("snapshot target %q contains a control character", target)
+		}
+	}
+	return nil
+}
