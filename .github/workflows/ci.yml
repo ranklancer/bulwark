@@ -6,22 +6,35 @@ on:
   pull_request:
     branches: [main]
 
-permissions:
-  contents: read
+# Least privilege: nothing at the top level, each job asks for what it needs.
+permissions: {}
+
+# One run per ref. A new push to a PR cancels the superseded run; main is
+# never cancelled so every merged commit gets a complete result.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 jobs:
   build-test:
     name: build & test
     runs-on: ubuntu-latest
+    timeout-minutes: 20
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          go-version: "1.22"
-          cache: true
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      # Toolchain comes from go.mod (`toolchain` directive) so CI can never
+      # drift from the module's pinned Go again.
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -48,40 +61,97 @@ jobs:
   lint:
     name: lint
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          go-version: "1.26.5"
-          cache: true
+          persist-credentials: false
+
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
 
       - name: Install golangci-lint (pinned; matches `make tools`)
-        run: go install github.com/golangci/golangci-lint/cmd/golangci-lint@v1.64.8
+        run: go install "github.com/golangci/golangci-lint/cmd/golangci-lint@$(make -s print-golangci-lint-version)"
 
       - name: Lint (canonical `make lint`)
         run: make lint
 
+  # Reachability-aware dependency + stdlib vulnerability scan, on every PR.
+  # Same fail-closed gate as the post-merge lane (expanded.yml), so a
+  # vulnerable bump is caught before merge instead of turning main red.
+  vuln:
+    name: govulncheck
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: govulncheck (gate)
+        run: bash scripts/govulncheck-gate.sh
+
+  # gosec security static analysis on every PR. Not a required check yet:
+  # it stays red until the open findings are fixed or justified (v1 unit
+  # U02). Fails closed: a tool that cannot build or run is a failure too.
+  sec:
+    name: gosec
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+      - name: Install gosec (pinned; matches `make tools`)
+        run: go install "github.com/securego/gosec/v2/cmd/gosec@$(make -s print-gosec-version)"
+      - name: gosec (canonical `make sec`)
+        run: make sec
+
   pii-scan:
     name: pii scan
     runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
       - name: Scan for accidental PII
         run: ./scripts/check-pii.sh
 
   perf:
     name: perf budget
     runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-
-      - uses: actions/setup-go@v5
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
-          go-version: "1.22"
-          cache: true
+          persist-credentials: false
 
-      - uses: actions/setup-node@v4
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        with:
+          go-version-file: go.mod
+          cache-dependency-path: go.sum
+
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4.4.0
         with:
           node-version: "22"
           cache: npm
@@ -106,12 +176,17 @@ jobs:
   docker-build:
     name: docker image build
     runs-on: ubuntu-latest
+    timeout-minutes: 20
     needs: build-test
+    permissions:
+      contents: read
     steps:
-      - uses: actions/checkout@v4
-      - uses: docker/setup-buildx-action@v3
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
+        with:
+          persist-credentials: false
+      - uses: docker/setup-buildx-action@8d2750c68a42422c14e847fe6c8ac0403b4cbd6f # v3.12.0
       - name: Build image
-        uses: docker/build-push-action@v6
+        uses: docker/build-push-action@10e90e3645eae34f1e60eeb005ba3a3d33f178e8 # v6.19.2
         with:
           context: .
           push: false
@@ -120,3 +195,17 @@ jobs:
             VERSION=ci
             COMMIT=${{ github.sha }}
             DATE=${{ github.event.repository.updated_at }}
+
+  # Flags newly-added dependencies with known vulnerabilities or
+  # disallowed licenses in the PR diff. Free on public repos.
+  dependency-review:
+    name: dependency review
+    if: github.event_name == 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/dependency-review-action@2031cfc080254a8a887f58cffee85186f0e49e48 # v4.9.0
+        with:
+          fail-on-severity: moderate
