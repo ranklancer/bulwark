@@ -669,3 +669,34 @@ func TestOutcome_RenameBackAppliedButReportedFailed_CleanRollback(t *testing.T) 
 	res := fastUpdater(&renameBackApplied{d}).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
 	assertOutcome(t, res, OutcomeRolledBack)
 }
+
+// refusingRestore models a backend that refuses to restore rather than
+// failing part way (ZFS with newer foreign snapshots, Proxmox manual-only):
+// Restore returns a wrapped sentinel without touching data.
+type refusingRestore struct{ fakeSnapshotBackend }
+
+var errRefused = errors.New("backend refuses rollback")
+
+func (r *refusingRestore) Restore(_ context.Context, id string) error {
+	return fmt.Errorf("%w: %s", errRefused, id)
+}
+
+func TestOutcome_BackendRefusesRestore_RollbackFailedSentinelKept(t *testing.T) {
+	d := newOutcomeDocker()
+	d.healthTimeline = unhealthyAfterStart
+	snap := &refusingRestore{}
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0",
+		ApplyOptions{SnapshotTarget: "tank/app"})
+	assertOutcome(t, res, OutcomeRollbackFailed)
+	if !errors.Is(res.Err, errRefused) {
+		t.Errorf("backend refusal not reachable via errors.Is: %v", res.Err)
+	}
+	if d.old().Running {
+		t.Error("old container started although its data was never restored")
+	}
+	if len(snap.destroyed) != 0 {
+		t.Errorf("snapshot destroyed after a refused restore: %v", snap.destroyed)
+	}
+}
