@@ -85,8 +85,8 @@ classification:
   # Maximum length of the release-notes excerpt embedded in notifications.
   changelog_max_chars: 500
 
-# Filesystem-level snapshot integration. Backends: zfs, btrfs, lvm, restic,
-# volume (Docker volume export), or "none" to disable.
+# Filesystem-level snapshot integration. Backends: zfs, btrfs, restic,
+# proxmox, or "none" to disable.
 snapshots:
   backend: none
   # Secure-by-default guard: `bulwark run --apply` REFUSES to start when no
