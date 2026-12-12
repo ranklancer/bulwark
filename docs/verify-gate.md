@@ -145,9 +145,28 @@ without that step; it is still scanned and notified about. To override an
 image's label, set the same key on the container to a different value (`""`
 for no hook).
 
-Upgrading: a break-glass label with no expiry now holds its container, and
-hooks run only from `hooks.hooks_root` (default `/hooks`, absolute paths only),
-so a hook elsewhere fails and a failing pre-update hook aborts the update.
+If the operator sets a label to exactly the value the image bakes in, the two
+cannot be told apart, so the label is treated as the image's: it is ignored
+and not carried onto the recreated container. Use a different value (for a
+hook, a different path to the same script) or the dashboard's per-container
+settings.
+
+Known limit: the check compares against the image the container runs now. A
+label that some other tool (an older bulwark, Watchtower, a "recreate" button)
+copied from an earlier image onto the container as an explicit label, and that
+the current image no longer carries, looks operator-set. Break-glass exposure
+from this is bounded by the 30-day expiry cap.
+
+Upgrading:
+
+- A break-glass label with no expiry, or one more than 30 days ahead, now holds
+  its container, even with the verify gate disabled.
+- Hooks run only from `hooks.hooks_root` (default `/hooks`; it must be an
+  absolute path other than `/`), and hook paths must be absolute, so a hook
+  elsewhere fails and a failing pre-update hook aborts the update.
+- A container with operator-only `bulwark.*` labels needs its running image to
+  be inspectable (`GET /images/{id}/json`; allow it on a socket proxy), or it
+  is held from auto-apply.
 
 Break-glass is intentionally easy to set but never silent: every honoured
 override is written to the append-only audit log and counted in metrics.

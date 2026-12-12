@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"log/slog"
 	"sync/atomic"
 	"testing"
@@ -12,6 +13,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/hooks"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
@@ -338,5 +340,46 @@ func TestLabelTrust_ApplyRefusesOptionLikeDataset(t *testing.T) {
 	events, _ := st.ReadAudit(10)
 	if len(events) == 0 || events[0].Action != store.ActionAppliedFailed {
 		t.Fatalf("expected an %q audit event, got %+v", store.ActionAppliedFailed, events)
+	}
+}
+
+// Acceptance (U10c, end to end): an operator hook label naming a path
+// outside hooks_root aborts the update before anything is pulled.
+func TestLabelTrust_HookOutsideRootAbortsApply(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	results := []scanner.Result{{
+		Container: docker.Container{ID: "old-id", Name: "sonarr", Image: ltImage,
+			Labels: map[string]string{"bulwark.hook.pre-update": "/bin/true"}},
+		LocalDigest:    "sha256:old",
+		RegistryDigest: "sha256:new",
+		Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
+	}}
+	stubDoc := &stubUpdaterDocker{containers: map[string]*docker.ContainerInspect{"old-id": {
+		ID: "old-id", Name: "/sonarr", ImageRef: ltImage, Running: true,
+		Config: json.RawMessage(`{"Image":"` + ltImage + `"}`), HostConfig: json.RawMessage(`{}`),
+	}}}
+	upd := &updater.Updater{Docker: stubDoc, Hooks: hooks.ExecRunner{HooksRoot: t.TempDir()}}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	oc, ok := out["sonarr"]
+	if !ok || oc.Success || oc.Err == nil || !errors.Is(oc.Err, hooks.ErrHookOutsideRoot) {
+		t.Fatalf("hook outside hooks_root must abort the apply; outcome=%+v", oc)
+	}
+	if n := atomic.LoadInt32(&stubDoc.pulls); n != 0 {
+		t.Fatalf("aborted apply must not pull; pulls=%d", n)
+	}
+}
+
+// An opt-out whose source cannot be verified (image not inspectable) holds
+// the container; it does not hide it from scanning and alerts.
+func TestLabelTrust_UninspectableOptOutHolds(t *testing.T) {
+	r, _, attempted, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "false"}, nil)
+	if r.Skipped || r.Assessment == nil {
+		t.Fatalf("unverifiable opt-out must not skip the scan; skipped=%v", r.Skipped)
+	}
+	if attempted || len(r.LabelProblems) == 0 {
+		t.Fatalf("unverifiable opt-out must hold apply; attempted=%v problems=%v", attempted, r.LabelProblems)
 	}
 }

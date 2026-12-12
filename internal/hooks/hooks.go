@@ -73,8 +73,9 @@ type Runner interface {
 }
 
 // ExecRunner is the production implementation. The hook's working directory
-// is set to the directory containing the script (so scripts that source
-// adjacent helpers work as expected).
+// is set to the directory containing the script, so scripts that source
+// adjacent helpers work as expected. That is the directory after symlink
+// resolution: for a symlinked hook it is the target's directory.
 //
 // HooksRoot is the only directory tree from which scripts will be executed.
 // Any hook path outside it (or escaping via symlink) is rejected with

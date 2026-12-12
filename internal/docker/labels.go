@@ -238,6 +238,9 @@ func ParseLabels(labels map[string]string) LabelOverrides {
 				out.problem("%s is set without %sverify.break-glass (the reason)", k, labelPrefix)
 			}
 		case "snapshot.dataset":
+			if strings.TrimSpace(v) == "" {
+				break // "" = no explicit dataset (also how an operator blanks an image's)
+			}
 			if err := types.ValidateSnapshotTarget(strings.TrimSpace(v)); err != nil {
 				out.problem("%s: %v", k, err)
 				break

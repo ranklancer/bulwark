@@ -136,6 +136,7 @@ func TestParseLabels_TrustProblems(t *testing.T) {
 		{"dash dataset after space", map[string]string{"bulwark.snapshot.dataset": "  -o x"}, "would be read as an option"},
 		{"control char dataset", map[string]string{"bulwark.snapshot.dataset": "tank/a\nb"}, "control character"},
 		{"good dataset", map[string]string{"bulwark.snapshot.dataset": "tank/docker/app"}, ""},
+		{"blank dataset is unset", map[string]string{"bulwark.snapshot.dataset": " "}, ""},
 		{"break-glass no expiry", map[string]string{"bulwark.verify.break-glass": "r"}, "break-glass must expire"},
 		{"break-glass bad expiry", map[string]string{"bulwark.verify.break-glass": "r", "bulwark.verify.break-glass-expires": "tomorrow"}, "not an RFC3339"},
 		{"expiry without reason", map[string]string{"bulwark.verify.break-glass-expires": "2026-01-02T15:04:05Z"}, "without bulwark.verify.break-glass"},

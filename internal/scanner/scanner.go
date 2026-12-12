@@ -177,6 +177,17 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		labelSourceProblems = append(labelSourceProblems, fmt.Sprintf(
 			"cannot verify that %s were set by the operator (running image could not be inspected)",
 			strings.Join(gated, ", ")))
+		// An unverifiable opt-out must hold, not hide: drop it so the
+		// container is still scanned and notified about.
+		if _, ok := c.Labels["bulwark.enable"]; ok {
+			kept := make(map[string]string, len(c.Labels))
+			for k, v := range c.Labels {
+				if k != "bulwark.enable" {
+					kept[k] = v
+				}
+			}
+			c.Labels = kept
+		}
 	}
 	r := Result{Container: c, ImageBakedLabels: imageBaked}
 
