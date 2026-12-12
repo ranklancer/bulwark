@@ -66,6 +66,22 @@ after v1 in section 6 (U11 to U13, U16, U17), plus the read-only MCP surface
 
 **C. Proven in production**
 
+0. **Soak-host prerequisites** (host-side changes; each needs the maintainer's
+   approval and runs from the maintainer's own machine, not from a cloud
+   session):
+   - The production host runs Docker Engine 29.x, so U10a must be merged
+     and in the release candidate before bulwark applies anything there.
+   - The host's Docker socket lockdown is in place: bulwark reaches the engine
+     only through a socket proxy that resolves from its network, its
+     `docker.host` points at that proxy, and the raw `docker.sock` mount is
+     removed.
+   - A soak-host config is committed to the maintainer's deployment (not this
+     repo) with snapshots on and a working backend, at least two notification
+     channels that reach the maintainer, verify on with the signature axis in
+     `block`, and the dead-man alert from U20. U03's strict validation must
+     accept it.
+   - Bulwark's compose profile is re-enabled only after the three items above
+     hold; the soak clock starts at that point.
 1. A release candidate built by the release workflow, signed, with SBOM and
    provenance (U21), runs on the maintainer's TrueNAS host for **28
    consecutive days** with no manual intervention in bulwark itself.
@@ -180,7 +196,7 @@ functions they own are disjoint, and the later PR rebases.
 | U20 | **Integration matrix and soak kit.** CI end-to-end on Ubuntu against Docker Engine 25 and current: real update, forced health failure, rollback, notification. Soak kit: deployment notes for TrueNAS, a rollback drill on a sacrificial service, a dead-man alert, and a ledger script that records the evidence in section 2C. | `.github/workflows/integration.yml`, `test/integration/`, new `docs/soak.md`, new `scripts/soak-ledger.sh` | Waves 1 and 2 | Sonnet / Opus (pass and fail criteria) | CI job green on both engine versions; the drill run in CI produces a ledger entry marked "rollback exercised, good". |
 | U21 | **Release candidate.** Version stamping, signed release artefacts, SBOM and provenance from `release.yml`, `v1.0.0-rc.1` tag process (the maintainer pushes the tag). | `.github/workflows/release.yml`, `docs/release/` | U19, U20 | Sonnet / Opus | A dry run of the release workflow on a branch produces signed artefacts that `cosign verify` accepts, with an SBOM attached. |
 | U22 | **Final adversarial review and public scrub.** Fresh Opus review of everything merged since `ea92a3d`, plus the pre-merge PII and secret scrub for a public repo. | none | U21 | Opus | No open blocker; scrub clean. |
-| S | **28-day soak** on the maintainer's TrueNAS host (maintainer operated). | n/a | U22 | n/a | Section 2C holds. |
+| S | **28-day soak** on the maintainer's TrueNAS host (maintainer operated). | n/a | U22, section 2C item 0 | n/a | Section 2C holds. |
 
 ## 5. Parallelism at a glance
 
