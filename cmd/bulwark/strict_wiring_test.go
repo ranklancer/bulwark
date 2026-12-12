@@ -173,13 +173,14 @@ func writeCfg(t *testing.T, body string) string {
 
 func TestRun_StartupFailsOnUnknownOrUnimplementedKeys(t *testing.T) {
 	cases := map[string]struct{ body, want string }{
-		"unknown key":             {"docker:\n  hots: x\n", "docker.hots"},
-		"not implemented key":     {"notifications:\n  shoutrrr:\n    enabled: true\n    urls: [\"x://y\"]\n", "notifications.shoutrrr"},
-		"overrides.containers":    {"overrides:\n  containers:\n    web:\n      risk_override: breaking\n", "overrides.containers"},
-		"invalid logging level":   {"logging:\n  level: loud\n", "logging.level"},
-		"cron and interval both":  {"schedule:\n  check: '0 3 * * *'\n  scan_interval: 1h\n", "schedule.check"},
-		"invalid health duration": {"health:\n  timeout: soon\n", "health.timeout"},
-		"removed key":             {"snapshots:\n  retention:\n    keep_last: 5\n", "snapshots.retention was removed"},
+		"unknown key":                 {"docker:\n  hots: x\n", "docker.hots"},
+		"not implemented key":         {"notifications:\n  shoutrrr:\n    enabled: true\n    urls: [\"x://y\"]\n", "notifications.shoutrrr"},
+		"container override field":    {"overrides:\n  containers:\n    web:\n      health_timeout: 5m\n", "overrides.containers.web.health_timeout"},
+		"container hook outside root": {"overrides:\n  containers:\n    web:\n      pre_update_hook: /bin/sh\n", "overrides.containers.web.pre_update_hook"},
+		"invalid logging level":       {"logging:\n  level: loud\n", "logging.level"},
+		"cron and interval both":      {"schedule:\n  check: '0 3 * * *'\n  scan_interval: 1h\n", "schedule.check"},
+		"invalid health duration":     {"health:\n  timeout: soon\n", "health.timeout"},
+		"removed key":                 {"snapshots:\n  retention:\n    keep_last: 5\n", "snapshots.retention was removed"},
 	}
 	for name, c := range cases {
 		var out, errb bytes.Buffer
