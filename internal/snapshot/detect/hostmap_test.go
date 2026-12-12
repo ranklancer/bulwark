@@ -338,9 +338,16 @@ func TestResolveTarget_UnknownLegacyChildIsAmbiguous(t *testing.T) {
 	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db/data"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
 		t.Fatalf("err = %v, want ErrAmbiguousTarget", err)
 	}
-	tbl.legacy = map[string]bool{"tank/other": true}
+	// A legacy dataset in another data pool has an unknown path too.
+	tbl.legacy = map[string]bool{"tank2/other": true}
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db/data"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Fatalf("other-pool legacy dataset: err = %v, want ErrAmbiguousTarget", err)
+	}
+	// OS-pool legacy datasets (TrueNAS boot environments) are ignored.
+	tbl.legacy = map[string]bool{"boot-pool/ROOT/25.10": true}
+	tbl.osPools = map[string]bool{"boot-pool": true}
 	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db/data"}}, nil, tbl, "zfs"); err != nil {
-		t.Fatalf("unrelated legacy dataset: %v", err)
+		t.Fatalf("OS-pool legacy dataset: %v", err)
 	}
 }
 
@@ -434,5 +441,38 @@ func TestLoadMountTable_UnconfirmedChildRefuses(t *testing.T) {
 	// A writable bind of the parent that contains an unconfirmed child.
 	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
 		t.Errorf("parent bind over unconfirmed child: err = %v", err)
+	}
+}
+
+// Round-5 review cases: an unconfirmed dataset with no confirmed ancestor,
+// one stacked at the same mountpoint, and a non-ZFS mount nested inside a
+// dataset must each make the bind unknown, never silently dropped or
+// attributed to the dataset around it.
+func TestResolveTarget_HiddenHoldersRefuse(t *testing.T) {
+	base := func() *MountTable {
+		tbl := NewMountTable([]Mount{{Source: "tank/apps", MountPoint: "/mnt/tank/apps", FSType: "zfs"}})
+		return tbl
+	}
+	tbl := base()
+	tbl.unconfirmed = []Mount{{Source: "tank2/db", MountPoint: "/mnt/tank2/db", FSType: "zfs"}}
+	self := []BindMount{{Source: "/mnt/tank/apps/a"}, {Source: "/mnt/tank2/db/a"}}
+	if _, err := ResolveTarget(self, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Errorf("unconfirmed without ancestor: err = %v", err)
+	}
+	tbl = base()
+	tbl.unconfirmed = []Mount{{Source: "tank/x", MountPoint: "/mnt/tank/apps", FSType: "zfs"}}
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/a"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Errorf("unconfirmed at same mountpoint: err = %v", err)
+	}
+	tbl = base()
+	tbl.other = []string{"/mnt/tank/apps/nfs"}
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/nfs/a"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Errorf("bind on nested nfs: err = %v", err)
+	}
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Errorf("bind containing nested nfs: err = %v", err)
+	}
+	if got, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/b"}}, nil, tbl, "zfs"); err != nil || got != "tank/apps" {
+		t.Errorf("sibling of nested nfs: got %q, %v", got, err)
 	}
 }

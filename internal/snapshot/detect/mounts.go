@@ -59,6 +59,10 @@ type MountTable struct {
 	osPools map[string]bool
 	// unconfirmed: see zfsListing.
 	unconfirmed []Mount
+	// other holds mount points of filesystems bulwark cannot snapshot
+	// (nfs, ext4, tmpfs, ...) from /proc/mounts. One nested inside a
+	// dataset means files below it are not in that dataset.
+	other []string
 	// reload rebuilds the table from the host; nil for tables built by
 	// NewMountTable.
 	reload func(ctx context.Context) (*MountTable, error)
@@ -137,6 +141,7 @@ func loadMountTableFromFS(probeFS fs.FS) (*MountTable, error) {
 	defer f.Close()
 
 	mounts := []Mount{}
+	var other []string
 	scanner := bufio.NewScanner(f)
 	for scanner.Scan() {
 		fields := strings.Fields(scanner.Text())
@@ -144,9 +149,12 @@ func loadMountTableFromFS(probeFS fs.FS) (*MountTable, error) {
 			continue
 		}
 		fstype := fields[2]
-		// Only fs types Bulwark can snapshot today. Adding new
-		// backends extends this allowlist.
+		// Only fs types Bulwark can snapshot today become rows. Adding
+		// new backends extends this allowlist.
 		if fstype != "zfs" && fstype != "btrfs" {
+			if mp := unescapeMount(fields[1]); mp != "/" {
+				other = append(other, filepath.Clean(mp))
+			}
 			continue
 		}
 		// Decode space → \040 escapes (mount paths can contain spaces).
@@ -159,7 +167,7 @@ func loadMountTableFromFS(probeFS fs.FS) (*MountTable, error) {
 	// Deepest mount point first so FindContaining's linear scan hits
 	// the most specific match before any parent.
 	sortDeepestFirst(mounts)
-	return &MountTable{all: mounts}, nil
+	return &MountTable{all: mounts, other: other}, nil
 }
 
 // zfsListing is what `zfs list` tells bulwark about the host's datasets.
@@ -210,7 +218,7 @@ func listZFSMounts(ctx context.Context, r snapshot.Runner) (zfsListing, bool) {
 			l.legacy[name] = true
 			continue
 		}
-		if !strings.HasPrefix(mp, "/") || canmount == "off" {
+		if !strings.HasPrefix(mp, "/") || (canmount == "off" && mounted != "yes") {
 			continue
 		}
 		m := Mount{Source: name, MountPoint: filepath.Clean(mp), FSType: "zfs"}

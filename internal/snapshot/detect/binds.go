@@ -138,15 +138,27 @@ type resolved struct {
 // the Docker socket can never select the OS root dataset). r.target is
 // "" when the source is on a candidate filesystem but cannot be mapped.
 func (t *MountTable) resolveBind(source, fsType string) (r resolved, found bool) {
+	clean := filepath.Clean(source)
 	m, ok := t.FindContaining(source)
+	// A dataset bulwark cannot confirm as mounted (deeper than the match,
+	// at the same path, or with no confirmed ancestor at all), or a
+	// mount of another filesystem type, may hold the bind: the data may
+	// live there rather than in the matched mount. Unknown, so the
+	// caller refuses. OS-pool datasets are never candidates.
+	for _, u := range t.unconfirmed {
+		if t.onRootFilesystem(u) || !pathContains(u.MountPoint, clean) {
+			continue
+		}
+		if !ok || len(u.MountPoint) > len(m.MountPoint) ||
+			(u.MountPoint == m.MountPoint && u.Source != m.Source) {
+			return resolved{}, true
+		}
+	}
 	if !ok || t.onRootFilesystem(m) || (fsType != "" && m.FSType != fsType) {
 		return resolved{}, false
 	}
-	// A dataset bulwark cannot confirm as mounted sits between the bind
-	// and the matched mount: the data may live in either. Unknown.
-	clean := filepath.Clean(source)
-	for _, u := range t.unconfirmed {
-		if pathContains(u.MountPoint, clean) && len(u.MountPoint) > len(m.MountPoint) {
+	for _, o := range t.other {
+		if pathContains(o, clean) && len(o) > len(m.MountPoint) {
 			return resolved{}, true
 		}
 	}
@@ -203,9 +215,17 @@ func (t *MountTable) coversOtherFilesystem(src string, target resolved, fsType s
 			return true
 		}
 	}
+	for _, o := range t.other {
+		if o != src && pathContains(src, o) {
+			return true
+		}
+	}
 	if fsType == "zfs" || fsType == "" {
+		// A legacy dataset outside the OS pools with no row has an
+		// unknown host path: it may be mounted anywhere, including under
+		// this target. Rare in data pools; refuse rather than guess.
 		for name := range t.legacy {
-			if !strings.HasPrefix(name, target.target+"/") {
+			if t.osPools[poolOf(name)] {
 				continue
 			}
 			known := false
