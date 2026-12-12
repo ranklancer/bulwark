@@ -423,3 +423,37 @@ func TestTrustLabels_ExpiredRecordDoesNotBlockOthers(t *testing.T) {
 		t.Fatalf("an expired break-glass on record must not block an unrelated record: %v", err)
 	}
 }
+
+func TestTrustLabels_NewReasonNeedsUsableExpiry(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	then := time.Now().Add(-2 * time.Hour)
+	if err := s.TrustLabels("c", map[string]string{tlBG: "r", tlExp: then.Add(time.Hour).UTC().Format(time.RFC3339)}, then); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TrustLabels("c", map[string]string{tlBG: "new reason"}, time.Now()); err == nil {
+		t.Fatal("a new reason paired with an expired expiry on record must be refused")
+	}
+}
+
+func TestRevokeLabels_BreakGlassPair(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now()
+	if err := s.TrustLabels("c", map[string]string{tlBG: "r", tlExp: now.Add(time.Hour).UTC().Format(time.RFC3339)}, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.RevokeLabels("c", []string{tlBG}); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.TrustedLabels("c"); got != nil {
+		t.Fatalf("revoking the reason must also revoke its expiry: %v", got)
+	}
+	if err := s.TrustLabels("c", map[string]string{"bulwark.enable": "false"}, now); err != nil {
+		t.Fatalf("later records must still validate: %v", err)
+	}
+}

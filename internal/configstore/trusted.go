@@ -132,6 +132,15 @@ func (s *Store) RevokeLabels(name string, keys []string) error {
 		rec := d.TrustedLabels[name]
 		for _, k := range keys {
 			delete(rec, k)
+			// The break-glass reason and its expiry only work as a pair;
+			// a half left behind would make every later record for the
+			// container fail validation.
+			switch k {
+			case "bulwark.verify.break-glass":
+				delete(rec, "bulwark.verify.break-glass-expires")
+			case "bulwark.verify.break-glass-expires":
+				delete(rec, "bulwark.verify.break-glass")
+			}
 		}
 		if len(rec) == 0 {
 			delete(d.TrustedLabels, name)
@@ -176,7 +185,13 @@ func validateTrustedSet(rec map[string]TrustedLabel, given map[string]string, no
 	// is a mistake: it could never be honoured.
 	// Both bounds are checked against the caller's clock too (ParseLabels
 	// reads the wall clock).
-	if raw, ok := given["bulwark.verify.break-glass-expires"]; ok {
+	raw, ok := given["bulwark.verify.break-glass-expires"]
+	if _, reason := given["bulwark.verify.break-glass"]; reason && !ok {
+		// A new reason pairs with the expiry already on record, which
+		// must still be usable.
+		raw, ok = kv["bulwark.verify.break-glass-expires"]
+	}
+	if ok {
 		exp, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
 		if err == nil && !now.Before(exp) {
 			return fmt.Errorf("configstore: bulwark.verify.break-glass-expires=%q is already in the past", raw)

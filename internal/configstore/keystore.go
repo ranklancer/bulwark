@@ -69,6 +69,20 @@ func LoadOrGenerateKey(dataDir string) ([]byte, error) {
 	if !errors.Is(err, os.ErrNotExist) {
 		return nil, fmt.Errorf("configstore: read key file: %w", err)
 	}
+	// Generate under the store's cross-process lock and look again, so two
+	// processes starting on a fresh data dir cannot install different keys
+	// (the link(2) install below also guards this where hard links exist).
+	unlock, err := lockFile(filepath.Join(dataDir, LockFileName))
+	if err != nil {
+		return nil, err
+	}
+	defer unlock()
+	if data, err := os.ReadFile(path); err == nil { // #nosec G304 -- bulwark's own keystore under the data dir
+		if len(data) != KeyLen {
+			return nil, fmt.Errorf("configstore: key file %s has wrong size (%d bytes; expected %d) — refusing to proceed", path, len(data), KeyLen)
+		}
+		return data, nil
+	}
 	key := make([]byte, KeyLen)
 	if _, err := io.ReadFull(rand.Reader, key); err != nil {
 		return nil, fmt.Errorf("configstore: generate key: %w", err)
