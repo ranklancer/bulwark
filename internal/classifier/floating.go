@@ -43,19 +43,23 @@ func IsFloatingTag(tag string) bool {
 	for _, tok := range strings.FieldsFunc(strings.ToLower(v.Prerelease+"."+v.Build), func(r rune) bool {
 		return r == '-' || r == '.' || r == '_' || r == '+'
 	}) {
-		if movingWords[tok] {
-			return true
+		for _, w := range movingWords {
+			if strings.Contains(tok, w) {
+				return true
+			}
 		}
 	}
 	return false
 }
 
 // movingWords are tag words that publishers use for a reference they move
-// from release to release.
-var movingWords = map[string]bool{
-	"latest": true, "stable": true, "edge": true, "nightly": true, "lts": true,
-	"main": true, "master": true, "develop": true, "dev": true, "current": true,
-	"rolling": true,
+// from release to release. A suffix token containing one ("stable1",
+// "nightly2024", "unstable") makes the tag float. This is a denylist: an
+// unlisted moving word still reads as precise (see the rationale note).
+var movingWords = []string{
+	"latest", "stable", "edge", "nightly", "lts", "main", "master", "develop",
+	"dev", "current", "rolling", "snapshot", "canary", "next", "testing",
+	"preview", "insider", "head", "trunk",
 }
 
 // labelVersion is a loosely parsed version label: one or more dot-separated
@@ -205,12 +209,10 @@ func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 			return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q, which is not a patch-only change.", tag, ev.Current, ev.Available)
 		}
 	}
-	// A two-component bump is a patch only when the tag pins the first
-	// component (postgres:16, 16.3 → 16.4). Under a tag that pins more, the
-	// tag-prefix check above already rejected a move.
-	if n == 2 && len(pre) != 1 {
-		return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q; a two-part version bump is a patch only under a tag that pins the first part.", tag, ev.Current, ev.Available)
-	}
+	// A two-component bump only gets here under a tag that pins exactly the
+	// first component (postgres:16, 16.3 → 16.4): a tag with no number was
+	// rejected above, and a tag pinning both components fails the prefix
+	// check on any move.
 	if avl.parts[n-1] <= cur.parts[n-1] {
 		return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q, which is not a forward patch bump.", tag, ev.Current, ev.Available)
 	}
