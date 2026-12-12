@@ -85,8 +85,9 @@ type Result struct {
 	ImageBakedLabels []string
 	// Override is the merged overrides.containers entry for this container
 	// (config.Overrides.ForContainer). Its risk is already folded into
-	// Assessment; the apply pipeline reads its hooks, under the container's
-	// own bulwark.hook.* labels, which win when both are set.
+	// Assessment; the apply pipeline reads its hooks when the container has
+	// no bulwark.hook.* label for that hook. A label and an override that set
+	// the same hook to different paths hold the container instead.
 	Override config.ContainerOverride
 	Err      error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }

@@ -80,6 +80,9 @@ func TestValidateContainerOverrides(t *testing.T) {
 		{"leading slash name", "", map[string]Override{"/app-db": {RiskOverride: "review"}}, "without the leading slash"},
 		{"slash in name", "", map[string]Override{"a/b": {RiskOverride: "review"}}, "without the leading slash"},
 		{"space in name", "", map[string]Override{"db ": {RiskOverride: "review"}}, "without the leading slash"},
+		{"shell negation", "", map[string]Override{"[!a]-db": {RiskOverride: "review"}}, "[^...]"},
+		{"go negation ok", "", map[string]Override{"[^a]-db": {RiskOverride: "review"}}, ""},
+		{"dots and underscores ok", "", map[string]Override{"my_app.db-[0-9]": {RiskOverride: "review"}}, ""},
 		{"safe cannot lower", "", map[string]Override{"db": {RiskOverride: "safe"}}, "can only raise risk"},
 	}
 	for _, tc := range cases {

@@ -260,6 +260,16 @@ func (o Overrides) ForContainer(name string) ContainerOverride {
 	return out
 }
 
+// nameOrGlobRune reports whether r may appear in an overrides.containers key:
+// a Docker container name character or path.Match glob syntax.
+func nameOrGlobRune(r rune) bool {
+	switch {
+	case r >= 'a' && r <= 'z', r >= 'A' && r <= 'Z', r >= '0' && r <= '9':
+		return true
+	}
+	return strings.ContainsRune("_.-*?[]^\\", r)
+}
+
 // validateContainerOverrides checks overrides.containers at startup: every key
 // must be a valid glob, risk_override must parse, and every hook must be an
 // absolute path inside hooks_root. The hook runner still re-checks the
@@ -281,11 +291,17 @@ func (c *Config) validateContainerOverrides() error {
 		if strings.TrimSpace(key) == "" {
 			return errors.New("overrides.containers has an empty container name")
 		}
-		// Docker names never contain "/" (the API's leading slash is
-		// stripped) or whitespace, so such a key could never match and its
-		// risk_override or hook would be dead config.
-		if strings.ContainsRune(key, '/') || strings.ContainsFunc(key, unicode.IsSpace) {
-			return fmt.Errorf("overrides.containers.%s: container names have no \"/\" or whitespace (write the name as shown by docker ps, without the leading slash)", key)
+		// Docker names are [a-zA-Z0-9][a-zA-Z0-9_.-]* (the API's leading
+		// slash is stripped). A key with any other character, apart from the
+		// path.Match glob syntax, could never match and its risk_override or
+		// hook would be dead config. "!" is refused on purpose: shell-style
+		// "[!a]" means "! or a" to path.Match, so it would invert the match.
+		if bad := strings.IndexFunc(key, func(r rune) bool { return !nameOrGlobRune(r) }); bad >= 0 {
+			hint := "write the name as shown by docker ps, without the leading slash"
+			if key[bad] == '!' {
+				hint = "negate a character class with [^...], not [!...]"
+			}
+			return fmt.Errorf("overrides.containers.%s: %q cannot appear in a container name pattern (%s)", key, key[bad:bad+1], hint)
 		}
 		if _, err := path.Match(key, ""); err != nil {
 			return fmt.Errorf("overrides.containers.%s: %q is not a valid name pattern: %w", key, key, err)
@@ -298,9 +314,10 @@ func (c *Config) validateContainerOverrides() error {
 				return fmt.Errorf("overrides.containers.%s.risk_override %q has no effect: overrides can only raise risk (use review or breaking)", key, ov.RiskOverride)
 			}
 		}
-		for field, p := range map[string]string{
-			"pre_update_hook": ov.PreUpdateHook, "post_update_hook": ov.PostUpdateHook, "rollback_hook": ov.RollbackHook,
+		for _, h := range []struct{ field, p string }{
+			{"pre_update_hook", ov.PreUpdateHook}, {"post_update_hook", ov.PostUpdateHook}, {"rollback_hook", ov.RollbackHook},
 		} {
+			field, p := h.field, h.p
 			if p == "" {
 				continue
 			}
