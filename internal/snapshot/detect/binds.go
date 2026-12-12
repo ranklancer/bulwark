@@ -221,11 +221,11 @@ func (t *MountTable) coversOtherFilesystem(src string, target resolved, fsType s
 		}
 	}
 	if fsType == "zfs" || fsType == "" {
-		// A legacy dataset outside the OS pools with no row has an
-		// unknown host path: it may be mounted anywhere, including under
-		// this target. Rare in data pools; refuse rather than guess.
+		// A legacy child of the target with no row has an unknown host
+		// path and may sit under the bind. (Legacy datasets elsewhere,
+		// such as TrueNAS's <pool>/.system, are not considered.)
 		for name := range t.legacy {
-			if t.osPools[poolOf(name)] {
+			if !strings.HasPrefix(name, target.target+"/") {
 				continue
 			}
 			known := false

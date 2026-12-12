@@ -29,13 +29,20 @@ func (f fakeStat) stat(p string) (uint64, uint64, error) {
 // bulwark's /proc/mounts shows container paths; the zfs tool reports the
 // host mountpoint, which is what Docker's bind sources use.
 func TestLoadMountTable_ZFSFromToolUsesHostMountpoints(t *testing.T) {
+	// /mnt is bound into bulwark at the same path, so tank, tank/apps and
+	// "my app" are visible at their host paths; tank/media is mounted
+	// only at a container path (/data), so it is not confirmed.
 	probe := fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte(
-		"tank/apps /data zfs rw 0 0\n" +
+		"tank/media /data zfs rw 0 0\n" +
+			"tank /mnt/tank zfs rw 0 0\n" +
+			"tank/apps /mnt/tank/apps zfs rw 0 0\n" +
+			"tank/apps/my\\040app /mnt/tank/apps/my\\040app zfs rw 0 0\n" +
 			"/dev/sdc /mnt/btrfs btrfs rw 0 0\n")}}
 	r := snapshot.NewFakeRunner()
 	r.On(zfsListCmd, []byte(
 		"tank\t/mnt/tank\tyes\ton\n"+
 			"tank/apps\t/mnt/tank/apps\tyes\ton\n"+
+			"tank/media\t/mnt/tank/media\tyes\ton\n"+
 			"tank/apps/my app\t/mnt/tank/apps/my app\tyes\ton\n"+
 			"tank/legacy\tlegacy\tyes\ton\n"+
 			"tank/off\t/mnt/tank/off\tno\toff\n"), nil)
@@ -51,6 +58,9 @@ func TestLoadMountTable_ZFSFromToolUsesHostMountpoints(t *testing.T) {
 	}
 	if _, ok := tbl.FindContaining("/data/sonarr"); ok {
 		t.Error("container-namespace zfs row must be replaced by the tool's host rows")
+	}
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/media/x"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Errorf("dataset not visible at its host path: err = %v, want ErrAmbiguousTarget", err)
 	}
 	if m, ok := tbl.FindContaining("/mnt/tank/off/x"); !ok || m.Source != "tank" {
 		// an unmounted canmount=off child: the path lives on the parent
@@ -338,16 +348,11 @@ func TestResolveTarget_UnknownLegacyChildIsAmbiguous(t *testing.T) {
 	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db/data"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
 		t.Fatalf("err = %v, want ErrAmbiguousTarget", err)
 	}
-	// A legacy dataset in another data pool has an unknown path too.
-	tbl.legacy = map[string]bool{"tank2/other": true}
-	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db/data"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
-		t.Fatalf("other-pool legacy dataset: err = %v, want ErrAmbiguousTarget", err)
-	}
-	// OS-pool legacy datasets (TrueNAS boot environments) are ignored.
-	tbl.legacy = map[string]bool{"boot-pool/ROOT/25.10": true}
-	tbl.osPools = map[string]bool{"boot-pool": true}
+	// Legacy datasets elsewhere (TrueNAS's tank/.system, boot
+	// environments) do not block a typical app.
+	tbl.legacy = map[string]bool{"tank/.system": true, "tank/.system/cores": true, "boot-pool/ROOT/25.10": true}
 	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db/data"}}, nil, tbl, "zfs"); err != nil {
-		t.Fatalf("OS-pool legacy dataset: %v", err)
+		t.Fatalf("unrelated legacy datasets: %v", err)
 	}
 }
 
@@ -386,7 +391,11 @@ func TestLoadMountTable_NoZFSToolMarksUnverified(t *testing.T) {
 // carry a real mountpoint (here /var, bound into bulwark for the socket)
 // are never targets.
 func TestLoadMountTable_ContainerisedOSPoolExcluded(t *testing.T) {
-	probe := fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte("overlay / overlay rw 0 0\n")}}
+	probe := fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte(
+		"overlay / overlay rw 0 0\n" +
+			"boot-pool/ROOT/25.10/var /var zfs rw 0 0\n" +
+			"boot-pool/.system /var/db/system zfs rw 0 0\n" +
+			"tank/apps/x /mnt/tank/apps/x zfs rw 0 0\n")}}
 	r := snapshot.NewFakeRunner()
 	r.On(zfsListCmd, []byte(
 		"boot-pool\tnone\tno\ton\n"+
@@ -409,7 +418,7 @@ func TestLoadMountTable_ContainerisedOSPoolExcluded(t *testing.T) {
 	// Root-on-ZFS with a "/" mountpoint marks its pool too.
 	r2 := snapshot.NewFakeRunner()
 	r2.On(zfsListCmd, []byte("rpool/os\t/\tno\ton\nrpool/data\t/srv\tyes\ton\n"), nil)
-	tbl2, _ := loadMountTable(context.Background(), probe, r2)
+	tbl2, _ := loadMountTable(context.Background(), fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte("rpool/data /srv zfs rw 0 0\n")}}, r2)
 	if _, err := ResolveTarget([]BindMount{{Source: "/srv/app"}}, nil, tbl2, "zfs"); !errors.Is(err, ErrNoTarget) {
 		t.Fatalf("rpool data: err = %v, want ErrNoTarget", err)
 	}
@@ -428,7 +437,8 @@ func TestLoadMountTable_UnconfirmedChildRefuses(t *testing.T) {
 			"tank/off\t/mnt/tank/off\tno\toff\n"+
 			"tank/a\t/mnt/tank/dup\tyes\ton\n"+
 			"tank/b\t/mnt/tank/dup\tyes\ton\n"), nil)
-	tbl, _ := loadMountTable(context.Background(), fstest.MapFS{}, r)
+	tbl, _ := loadMountTable(context.Background(), fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte(
+		"tank /mnt/tank zfs rw 0 0\ntank/a /mnt/tank/dup zfs rw 0 0\ntank/b /mnt/tank/dup zfs rw 0 0\n")}}, r)
 	for _, p := range []string{"/mnt/tank/enc/app", "/mnt/tank/new/app", "/mnt/tank/dup/app"} {
 		if got, err := ResolveTarget([]BindMount{{Source: p}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
 			t.Errorf("%s: got %q, %v; want ErrAmbiguousTarget", p, got, err)

@@ -113,8 +113,29 @@ func loadMountTable(ctx context.Context, probeFS fs.FS, r snapshot.Runner) (*Mou
 		tbl.zfsUnverified = true
 		return tbl, nil
 	}
-	tbl.legacy, tbl.osPools, tbl.unconfirmed = listing.legacy, listing.osPools, listing.unconfirmed
-	legacy, zfsMounts := listing.legacy, listing.mounts
+	tbl.legacy, tbl.osPools = listing.legacy, listing.osPools
+	legacy := listing.legacy
+	// libzfs's "mounted" matches by dataset name in bulwark's namespace,
+	// not by path. A row is confirmed only when bulwark also sees the
+	// dataset mounted at its host mountpoint, so the host path, and any
+	// other filesystem mounted under it, is visible here. Inside a
+	// container that needs the host data path bound at the same path
+	// (with rslave propagation so later mounts appear).
+	visible := map[Mount]bool{}
+	for _, m := range tbl.all {
+		if m.FSType == "zfs" {
+			visible[Mount{Source: m.Source, MountPoint: filepath.Clean(m.MountPoint), FSType: "zfs"}] = true
+		}
+	}
+	var zfsMounts []Mount
+	tbl.unconfirmed = listing.unconfirmed
+	for _, m := range listing.mounts {
+		if visible[m] {
+			zfsMounts = append(zfsMounts, m)
+		} else {
+			tbl.unconfirmed = append(tbl.unconfirmed, m)
+		}
+	}
 	// The zfs tool answered: its host mountpoints replace whatever ZFS
 	// rows bulwark's own namespace showed, except for datasets with
 	// mountpoint=legacy, whose mount path only /proc/mounts knows.
