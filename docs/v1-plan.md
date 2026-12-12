@@ -80,8 +80,18 @@ after v1 in section 6 (U11 to U13, U16, U17), plus the read-only MCP surface
      channels that reach the maintainer, verify on with the signature axis in
      `block`, and the dead-man alert from U20. U03's strict validation must
      accept it.
-   - Bulwark's compose profile is re-enabled only after the three items above
-     hold; the soak clock starts at that point.
+   - Snapshots on ZFS need the bulwark container to have `/dev/zfs` passed
+     in and `zfs allow` delegation on its datasets for the user it runs as,
+     because U10f makes `--apply` refuse to start without a working snapshot
+     backend.
+   - When bulwark runs in a container, snapshot auto-pick works only if the
+     host's `/mnt` is bind-mounted into bulwark at the same path with `rslave`
+     propagation (U10h). U19 documents this in the deployment guide.
+   - Expect more REVIEW items: after U10g, official images without an OCI
+     version label (for example `postgres`) on floating tags stay REVIEW.
+     Reading version evidence such as `PG_VERSION` is a post-v1 idea.
+   - Bulwark's compose profile is re-enabled only after the items above hold;
+     the soak clock starts at that point.
 1. A release candidate built by the release workflow, signed, with SBOM and
    provenance (U21), runs on the maintainer's TrueNAS host for **28
    consecutive days** with no manual intervention in bulwark itself.
@@ -195,7 +205,7 @@ functions they own are disjoint, and the later PR rebases.
 | U19 | **Documentation pass.** Correct the Watchtower table (hooks, metrics, labels, templated notifications exist there), CLI table (`admit`, `capture`, `canary`, `pin`), Go badge, module path, the broken "design notes" links (map to `docs/design/decision-*.md`), roadmap, out-of-scope list, portability tiers, the opt-out wording in the compose example, "Coming from Watchtower or DIUN" guide, and the published-docs decision. | `README.md`, `docs/`, `docker-compose.example.yaml` | Waves 1 and 2 | Sonnet / Opus | Link checker finds no broken links; every CLI subcommand in `main.go` appears in the README; every Watchtower flag and label appears in the migration guide. |
 | U20 | **Integration matrix and soak kit.** CI end-to-end on Ubuntu against Docker Engine 25 and current: real update, forced health failure, rollback, notification. Soak kit: deployment notes for TrueNAS, a rollback drill on a sacrificial service, a dead-man alert, and a ledger script that records the evidence in section 2C. | `.github/workflows/integration.yml`, `test/integration/`, new `docs/soak.md`, new `scripts/soak-ledger.sh` | Waves 1 and 2 | Sonnet / Opus (pass and fail criteria) | CI job green on both engine versions; the drill run in CI produces a ledger entry marked "rollback exercised, good". |
 | U21 | **Release candidate.** Version stamping, signed release artefacts, SBOM and provenance from `release.yml`, `v1.0.0-rc.1` tag process (the maintainer pushes the tag). | `.github/workflows/release.yml`, `docs/release/` | U19, U20 | Sonnet / Opus | A dry run of the release workflow on a branch produces signed artefacts that `cosign verify` accepts, with an SBOM attached. |
-| U22 | **Final adversarial review and public scrub.** Fresh Opus review of everything merged since `ea92a3d`, plus the pre-merge PII and secret scrub for a public repo. | none | U21 | Opus | No open blocker; scrub clean. |
+| U22 | **Final adversarial review and public scrub.** Fresh Opus review of everything merged since `ea92a3d`, plus the pre-merge PII and secret scrub for a public repo. Also settles the non-blocking U03 follow-ups: a dashboard health edit is dropped silently when a flag pins the value; scans are not serialised (check U10i covers every entry point); the JSON config check accepts a stray closing brace. | none | U21 | Opus | No open blocker; scrub clean. |
 | S | **28-day soak** on the maintainer's TrueNAS host (maintainer operated). | n/a | U22, section 2C item 0 | n/a | Section 2C holds. |
 
 ## 5. Parallelism at a glance
