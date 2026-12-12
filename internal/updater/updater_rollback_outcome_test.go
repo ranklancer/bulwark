@@ -423,3 +423,145 @@ func TestOutcome_RestoreTimeoutExceeded_RollbackFailedOldStopped(t *testing.T) {
 		t.Error("old container started on a half-restored tree")
 	}
 }
+
+// --- review follow-ups -------------------------------------------------------
+
+// settlingDocker reports the old container Running for the first `downAfter`
+// inspects after a failed stop, then not running: the daemon finishing a
+// stop the client already gave up on. A start before that point would get
+// a 304 and the container would then die.
+type settlingDocker struct {
+	*outcomeDocker
+	downAfter  int
+	inspects   int
+	stopFailed bool
+}
+
+func (s *settlingDocker) StopContainer(ctx context.Context, id string, t int) error {
+	err := s.outcomeDocker.StopContainer(ctx, id, t)
+	if err != nil && id == "old-id" {
+		s.stopFailed = true
+	}
+	return err
+}
+
+func (s *settlingDocker) InspectContainer(ctx context.Context, id string) (*docker.ContainerInspect, error) {
+	if s.stopFailed && id == "old-id" {
+		s.inspects++
+		if s.inspects == s.downAfter {
+			s.old().Running = false // the daemon's SIGKILL lands
+			s.ops = append(s.ops, "daemon-killed:old-id")
+		}
+	}
+	return s.outcomeDocker.InspectContainer(ctx, id)
+}
+
+func TestOutcome_StopTimeoutRace_RestartsAfterDaemonFinishesStop(t *testing.T) {
+	d := newOutcomeDocker()
+	d.failNth["stop"] = 1 // client timeout; container still Running
+	sd := &settlingDocker{outcomeDocker: d, downAfter: 3}
+	u := fastUpdater(sd)
+	u.stopSettle = time.Minute
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+
+	assertOutcome(t, res, OutcomeStopFailedRestored)
+	killed, started := -1, -1
+	for i, op := range d.ops {
+		switch op {
+		case "daemon-killed:old-id":
+			killed = i
+		case "start:old-id":
+			started = i
+		}
+	}
+	if killed < 0 || started < killed {
+		t.Fatalf("restart happened before the daemon finished the stop (killed=%d started=%d)\nops: %v", killed, started, d.ops)
+	}
+	if !d.old().Running {
+		t.Error("old container not running after recovery")
+	}
+}
+
+func TestOutcome_StopFailedButStillRunning_LeftRunningAfterWindow(t *testing.T) {
+	d := newOutcomeDocker()
+	d.failNth["stop"] = 1 // daemon refused; container never stops
+	u := fastUpdater(d)
+	u.stopSettle = 5 * time.Millisecond
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeStopFailedRestored)
+	if !d.old().Running {
+		t.Error("old container should still be running")
+	}
+}
+
+func TestOutcome_StopSettleWindowCoversContainerStopTimeout(t *testing.T) {
+	u := &Updater{StopTimeoutSec: 20}
+	insp := sampleInspect("old-id", "app", "x:1")
+	if got := u.stopSettleWindow(insp); got != 35*time.Second {
+		t.Errorf("window = %s, want 35s (configured 20s + 15s margin)", got)
+	}
+	insp.Config = []byte(`{"Image":"x:1","StopTimeout":90}`)
+	if got := u.stopSettleWindow(insp); got != 105*time.Second {
+		t.Errorf("window = %s, want 105s (container StopTimeout 90s + 15s)", got)
+	}
+	if got := (&Updater{}).stopSettleWindow(nil); got != 25*time.Second {
+		t.Errorf("window = %s, want 25s (engine default 10s + 15s)", got)
+	}
+}
+
+// renameAppliedDocker applies the first rename but returns an error, as a
+// client timeout after the daemon acted would.
+type renameAppliedDocker struct{ *outcomeDocker }
+
+func (r *renameAppliedDocker) RenameContainer(ctx context.Context, id, name string) error {
+	r.calls["rename"]++
+	_ = r.fakeDocker.RenameContainer(ctx, id, name)
+	if r.calls["rename"] == 1 {
+		return errors.New("client timeout")
+	}
+	return nil
+}
+
+func TestOutcome_RenameAppliedButReportedFailed_RenamedBack(t *testing.T) {
+	d := newOutcomeDocker()
+	res := fastUpdater(&renameAppliedDocker{d}).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeStopFailedRestored)
+	if got := d.old().NameWithoutSlash(); got != "app" {
+		t.Errorf("old container left as %q, want %q", got, "app")
+	}
+}
+
+func TestOutcome_CreateFailure_NoRestoreSnapshotDestroyed(t *testing.T) {
+	d := newOutcomeDocker()
+	d.failurePoints["create"] = errors.New("bad config")
+	snap := &fakeSnapshotBackend{failOnRestore: true} // a restore would fail
+	u := fastUpdater(d)
+	u.Snapshots = snap
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0",
+		ApplyOptions{SnapshotTarget: "tank/app"})
+	// No new container ever existed, so the data is untouched: no restore,
+	// and a clean rollback with the old container running.
+	assertOutcome(t, res, OutcomeRolledBack)
+	if !d.old().Running {
+		t.Error("old container not running")
+	}
+	if len(snap.destroyed) != 1 {
+		t.Errorf("unused snapshot not destroyed: %v", snap.destroyed)
+	}
+}
+
+func TestOutcome_RollbackErrorsKeepTheirType(t *testing.T) {
+	d := newOutcomeDocker()
+	d.healthTimeline = unhealthyAfterStart
+	slow := &slowRestoreBackend{takes: time.Hour, declared: time.Minute}
+	u := fastUpdater(d)
+	u.Snapshots = declaringRestoreBackend{slow}
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0",
+		ApplyOptions{SnapshotTarget: "tank/app"})
+	if !errors.Is(res.Err, context.DeadlineExceeded) {
+		t.Errorf("restore timeout not reachable via errors.Is: %v", res.Err)
+	}
+	if strings.Contains(res.Err.Error(), "\n") {
+		t.Errorf("rollback error spans lines: %q", res.Err)
+	}
+}

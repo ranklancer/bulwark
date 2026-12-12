@@ -25,6 +25,7 @@ package updater
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"log/slog"
@@ -94,6 +95,11 @@ type Updater struct {
 
 	// Now is overrideable for deterministic tests.
 	Now func() time.Time
+
+	// stopSettle overrides how long recovery waits for a stop that failed
+	// client-side to finish daemon-side. Zero computes it from the stop
+	// grace period. Tests only.
+	stopSettle time.Duration
 
 	// Verify, when non-nil, runs a supply-chain verification of the target image
 	// BEFORE the pull step (verify-before-pull, the verify-before-pull design). A block verdict aborts
@@ -385,14 +391,14 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		// context, a daemon error): the old container can be down. Restart
 		// it and confirm it runs. The data was not touched by the new image,
 		// so the snapshot is not needed; destroy it so it doesn't leak.
-		u.recoverBeforeCreate(&res, insp.ID, originalName, fmt.Errorf("stop old: %w", err), logger)
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("stop old: %w", err), true, logger)
 		return res
 	}
 
 	// --- 4. Rename old to preserve it for rollback -------------------------
 	preservedName := originalName + "-bulwark-old"
 	if err := u.Docker.RenameContainer(ctx, insp.ID, preservedName); err != nil {
-		u.recoverBeforeCreate(&res, insp.ID, originalName, fmt.Errorf("rename old: %w", err), logger)
+		u.recoverBeforeCreate(&res, insp, originalName, fmt.Errorf("rename old: %w", err), false, logger)
 		return res
 	}
 
@@ -475,24 +481,113 @@ func finishRollback(res *Result, cause, rbErr error) {
 
 // recoverBeforeCreate handles a failure to stop or rename the old container,
 // before any new container exists. It runs on a fresh context (the caller's
-// may be the very thing that was cancelled), restarts the old container,
-// confirms it is running, and destroys the snapshot, which nothing has
-// written past.
-func (u *Updater) recoverBeforeCreate(res *Result, oldID, name string, cause error, logger *slog.Logger) {
-	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+// may be the very thing that was cancelled) and:
+//
+//  1. after a failed stop (stopFailed), waits for it to settle daemon-side, so a
+//     daemon still inside the stop grace period cannot kill the container
+//     after it has been reported restored;
+//  2. restarts the old container and confirms it is running;
+//  3. renames it back if the daemon applied a rename the client never saw
+//     acknowledged;
+//  4. only then destroys the snapshot, which nothing has written past, so a
+//     slow destroy cannot delay the restart.
+func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect, name string, cause error, stopFailed bool, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout()+u.stopSettleWindow(old))
 	defer cancel()
 	logger.Warn("updater: could not take old container out of service; restarting it",
-		"container", name, "id", oldID, "err", cause)
+		"container", name, "id", old.ID, "err", cause)
+
+	var err error
+	if stopFailed {
+		err = u.waitStopSettled(ctx, old)
+	}
+	if err == nil {
+		err = u.startAndConfirm(ctx, old.ID)
+	}
+	if err == nil {
+		err = u.ensureName(ctx, old.ID, name)
+	}
 	u.tryDestroySnapshot(ctx, res, logger)
-	if err := u.startAndConfirm(ctx, oldID); err != nil {
+	if err != nil {
 		res.Outcome = OutcomeRollbackFailed
 		res.Err = fmt.Errorf("%w; %w: old container %s may be down: %w", cause, ErrRollbackFailed, name, err)
 		logger.Error("updater: old container could not be restarted; service may be down",
-			"container", name, "id", oldID, "err", err)
+			"container", name, "id", old.ID, "err", err)
 		return
 	}
 	res.Outcome = OutcomeStopFailedRestored
 	res.Err = cause
+}
+
+// waitStopSettled polls until the container is no longer running or the
+// stop settle window passes. A stop can fail on the client (timeout,
+// cancelled context) while the daemon carries on and kills the container
+// at the end of its grace period; restarting before then gets a 304 on a
+// container that is about to die. If the window passes with the container
+// still running, the daemon is not stopping it and it is left as it is.
+func (u *Updater) waitStopSettled(ctx context.Context, old *docker.ContainerInspect) error {
+	interval := u.HealthInterval
+	if interval <= 0 {
+		interval = time.Second
+	}
+	deadline := time.Now().Add(u.stopSettleWindow(old))
+	for {
+		insp, err := u.Docker.InspectContainer(ctx, old.ID)
+		if err != nil {
+			return fmt.Errorf("wait for stop to settle: %w", err)
+		}
+		if insp == nil {
+			return errors.New("wait for stop to settle: old container not found")
+		}
+		if !insp.Running || !time.Now().Before(deadline) {
+			return nil
+		}
+		t := time.NewTimer(interval)
+		select {
+		case <-ctx.Done():
+			t.Stop()
+			return fmt.Errorf("wait for stop to settle: %w", ctx.Err())
+		case <-t.C:
+		}
+	}
+}
+
+// stopSettleWindow is the longest the daemon may still be stopping the
+// container after the client gave up: the larger of the configured stop
+// timeout, the container's own StopTimeout and the engine default (10s),
+// plus a margin.
+func (u *Updater) stopSettleWindow(old *docker.ContainerInspect) time.Duration {
+	if u.stopSettle > 0 {
+		return u.stopSettle
+	}
+	grace := 10
+	if u.StopTimeoutSec > grace {
+		grace = u.StopTimeoutSec
+	}
+	var cfg struct {
+		StopTimeout *int `json:"StopTimeout"`
+	}
+	if old != nil && len(old.Config) > 0 && json.Unmarshal(old.Config, &cfg) == nil &&
+		cfg.StopTimeout != nil && *cfg.StopTimeout > grace {
+		grace = *cfg.StopTimeout
+	}
+	return time.Duration(grace)*time.Second + 15*time.Second
+}
+
+// ensureName renames the container back to name when the daemon applied a
+// rename whose response the client never received.
+func (u *Updater) ensureName(ctx context.Context, id, name string) error {
+	insp, err := u.Docker.InspectContainer(ctx, id)
+	if err != nil {
+		return fmt.Errorf("check old name: %w", err)
+	}
+	if insp == nil || insp.NameWithoutSlash() == name {
+		return nil
+	}
+	if err := u.Docker.RenameContainer(ctx, id, name); err != nil {
+		return fmt.Errorf("old container is running as %s, rename back failed: %w", insp.NameWithoutSlash(), err)
+	}
+	return nil
 }
 
 // startAndConfirm starts a container and confirms through inspect that it
@@ -585,9 +680,9 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
 	logger.Warn("updater: rolling back", "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
-	var rbErrs []string
+	var rbErrs []error
 	fail := func(format string, args ...any) {
-		rbErrs = append(rbErrs, fmt.Sprintf(format, args...))
+		rbErrs = append(rbErrs, fmt.Errorf(format, args...))
 	}
 
 	// Phase 1: take the new container away. Its own context, sized to the
@@ -601,7 +696,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		}
 		if err := u.Docker.RemoveContainer(ctx, newID, true); err != nil {
 			newGone = false
-			fail("remove new: %v", err)
+			fail("remove new: %w", err)
 		}
 		cancel()
 	}
@@ -611,12 +706,22 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		fail("old container left stopped under %s: the new container may still be running; snapshot %q not restored", preservedName, snapshotID)
 	default:
 		dataOK := true
-		// Phase 2: data restore, on its own deadline (H6).
-		if u.Snapshots != nil && snapshotID != "" {
+		// Phase 2: data restore, on its own deadline (H6). Skipped when no
+		// new container was ever created: nothing has written past the
+		// snapshot, and a needless restore that fails would turn a harmless
+		// abort into an outage (ZFS rollback -r also destroys newer
+		// snapshots). The snapshot is destroyed instead.
+		if u.Snapshots != nil && snapshotID != "" && newID == "" {
+			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+			if err := u.Snapshots.Destroy(ctx, snapshotID); err != nil {
+				logger.Warn("updater: failed to destroy unused filesystem snapshot", "id", snapshotID, "err", err)
+			}
+			cancel()
+		} else if u.Snapshots != nil && snapshotID != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), u.restoreTimeout())
 			if err := u.Snapshots.Restore(ctx, snapshotID); err != nil {
 				dataOK = false
-				fail("restore snapshot: %v", err)
+				fail("restore snapshot: %w", err)
 			} else {
 				logger.Info("updater: filesystem snapshot restored", "id", snapshotID)
 			}
@@ -628,11 +733,11 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		runningAs := originalName
 		if err := u.Docker.RenameContainer(ctx, oldID, originalName); err != nil {
 			runningAs = preservedName
-			fail("rename old back: %v", err)
+			fail("rename old back: %w", err)
 		}
 		if dataOK {
 			if err := u.startAndConfirm(ctx, oldID); err != nil {
-				fail("%v", err)
+				fail("%w", err)
 			} else if runningAs != originalName {
 				fail("old container is running under %s, not %s", preservedName, originalName)
 			}
@@ -643,7 +748,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 	}
 
 	if len(rbErrs) > 0 {
-		logger.Error("updater: ROLLBACK FAILED", "old_id", oldID, "new_id", newID, "snapshot", snapshotID, "errors", strings.Join(rbErrs, "; "))
+		logger.Error("updater: ROLLBACK FAILED", "old_id", oldID, "new_id", newID, "snapshot", snapshotID, "errors", rollbackErrors(rbErrs).Error())
 	}
 
 	// Phase 4: the rollback hook fires whether or not the rollback worked;
@@ -657,11 +762,26 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		cancel()
 	}
 
-	if len(rbErrs) > 0 {
-		return errors.New(strings.Join(rbErrs, "; "))
+	if len(rbErrs) == 0 {
+		return nil
 	}
-	return nil
+	return rollbackErrors(rbErrs)
 }
+
+// rollbackErrors joins rollback step errors on one line (they end up in
+// audit details and notifications) while keeping each one reachable by
+// errors.Is and errors.As.
+type rollbackErrors []error
+
+func (e rollbackErrors) Error() string {
+	parts := make([]string, len(e))
+	for i, err := range e {
+		parts[i] = err.Error()
+	}
+	return strings.Join(parts, "; ")
+}
+
+func (e rollbackErrors) Unwrap() []error { return e }
 
 // waitForHealthy polls the new container's health status until either it
 // reports healthy, an unhealthy status is returned (terminal — no point
