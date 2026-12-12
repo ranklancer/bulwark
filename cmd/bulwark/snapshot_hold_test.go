@@ -167,3 +167,18 @@ func TestResolveSnapshotTarget_NoBackendHoldNotesRestart(t *testing.T) {
 		t.Fatalf("unexpected hold: %q", hold)
 	}
 }
+
+func TestResolveSnapshotTarget_InvalidInferredTargetHolds(t *testing.T) {
+	prev := inferSnapshotTargetFromBinds
+	inferSnapshotTargetFromBinds = func([]detect.BindMount, *detect.MountTable) (string, bool) {
+		return "-oops", true
+	}
+	t.Cleanup(func() { inferSnapshotTargetFromBinds = prev })
+
+	results, stub := holdFixture(map[string]string{"bulwark.snapshot.auto": "true"})
+	upd := &updater.Updater{Docker: stub, Snapshots: snapshot.NewZFS(snapshot.NewFakeRunner()), MountTable: &detect.MountTable{}, Logger: slog.Default()}
+	target, hold := resolveSnapshotTarget(context.Background(), configstore.EffectiveSnapshotPlan{Auto: true, Reason: "label-auto"}, upd, results[0].Container.ID)
+	if target != "" || !strings.Contains(hold, "unusable target") {
+		t.Fatalf("an invalid inferred target must hold, got target=%q hold=%q", target, hold)
+	}
+}

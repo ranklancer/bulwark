@@ -8,6 +8,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/snapshot/detect"
 	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // snapshotAdvice is appended to every hold reason so the operator knows how
@@ -83,6 +84,11 @@ func resolveSnapshotTarget(ctx context.Context, plan configstore.EffectiveSnapsh
 	t, ok := inferSnapshotTargetFromBinds(binds, u.MountTable)
 	if !ok {
 		return "", fmt.Sprintf("snapshot auto-infer requested by %s but no bind mount lives on a snapshot-capable filesystem (zfs/btrfs); %s", requestedBy, advice)
+	}
+	// The inferred target reaches zfs/btrfs as an argument, so it gets the
+	// same check as an operator-set dataset (no argument injection).
+	if err := types.ValidateSnapshotTarget(t); err != nil {
+		return "", fmt.Sprintf("snapshot auto-infer requested by %s inferred an unusable target: %v; %s", requestedBy, err, advice)
 	}
 	return t, ""
 }

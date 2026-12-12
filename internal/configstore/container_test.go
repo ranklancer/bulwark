@@ -115,3 +115,23 @@ func TestComputeEffectiveSnapshot(t *testing.T) {
 		})
 	}
 }
+
+// U10c: a snapshot target is passed to zfs/btrfs/restic as an argument, so a
+// leading "-" (option injection) is refused at the configstore too. Empty
+// stays legal: it means "no snapshot".
+func TestStore_ContainerOverride_RejectsOptionLikeDataset(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, bad := range []string{"-r", " -o mountpoint=/", "tank/a\nb"} {
+		ds := bad
+		if err := s.SetContainerOverride("x", ContainerOverride{SnapshotDataset: &ds}); err == nil {
+			t.Errorf("dataset %q must be refused", bad)
+		}
+	}
+	empty := ""
+	if err := s.SetContainerOverride("x", ContainerOverride{SnapshotDataset: &empty}); err != nil {
+		t.Errorf("empty dataset (no snapshot) must stay legal: %v", err)
+	}
+}
