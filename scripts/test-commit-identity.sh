@@ -78,6 +78,19 @@ expect_reject "1+[bot]@users.noreply.github.com"
 # NEGATIVE — trailing junk after the domain stays rejected.
 expect_reject "1+evil[bot]@users.noreply.github.com.example.com"
 
+# NEGATIVE — Unicode look-alikes must not case-fold onto ASCII.
+LC_ALL=C.UTF-8 expect_reject "1+a@users.noreply.gıthub.com"
+LC_ALL=C.UTF-8 expect_reject "1+a@userſ.noreply.github.com"
+LC_ALL=C.UTF-8 expect_reject "noreply@gıthub.com"
+LC_ALL=C.UTF-8 expect_reject "1+ı@users.noreply.github.com"
+
+# NEGATIVE — an empty commit range is a failure, not a pass.
+if printf '\n' | bash "$check" >/dev/null 2>&1; then
+  echo "FAIL: expected REJECT on empty input but check ACCEPTED" >&2; fail=1
+else
+  echo "PASS (reject) : <empty input>"
+fi
+
 if [ "$fail" -ne 0 ]; then
   echo "commit-identity negative test: FAILED" >&2
   exit 1

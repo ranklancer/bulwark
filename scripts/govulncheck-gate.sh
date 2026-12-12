@@ -3,10 +3,11 @@
 # lane (expanded.yml). Moved verbatim out of expanded.yml so both lanes run
 # the identical fail-closed logic. See the comments below for the policy.
 set -euo pipefail
-go install "golang.org/x/vuln/cmd/govulncheck@$(make -s print-govulncheck-version)"
+go install "golang.org/x/vuln/cmd/govulncheck@$(make -s --no-print-directory print-govulncheck-version)"
 
-OUT="${RUNNER_TEMP:-.}/govulncheck.json"
-GV_STDERR="${RUNNER_TEMP:-.}/govulncheck.stderr"
+WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/govulncheck.XXXXXX")"
+OUT="$WORK/govulncheck.json"
+GV_STDERR="$WORK/govulncheck.stderr"
 set +e
 govulncheck -format json ./... > "$OUT" 2> "$GV_STDERR"
 GV_EXIT=$?
@@ -73,26 +74,30 @@ if [ "$NONSTDLIB_COUNT" -gt 0 ]; then
 fi
 
 echo "govulncheck: 0 non-stdlib findings -- PASS (build-blocking category clean)"
-echo "govulncheck: $STDLIB_COUNT stdlib/toolchain finding(s) across $STDLIB_OSV_COUNT distinct OSV id(s) -- KNOWN-ACCEPTED, not build-blocking"
+echo "govulncheck: $STDLIB_COUNT stdlib/toolchain finding(s) across $STDLIB_OSV_COUNT distinct OSV id(s) (each must be in STDLIB_OSV_ACCEPTED, checked below)"
 
-# Drift detection: previously a NEW stdlib CVE would only show up as a
-# changed number inside the folded ::group:: below, on an otherwise-green
-# check -- nobody would notice. STDLIB_OSV_BASELINE is the last-reviewed
-# count of distinct stdlib OSV ids (verified 45 as of this commit). If the
-# live count exceeds it, a new stdlib vuln has landed since the baseline
-# was set: fail loudly, name the OSV id(s)/symbol(s) so a maintainer can
-# review them, then bump STDLIB_OSV_BASELINE once reviewed.
-STDLIB_OSV_BASELINE=45
-if [ "$STDLIB_OSV_COUNT" -gt "$STDLIB_OSV_BASELINE" ]; then
-  echo "::error::stdlib OSV drift detected: $STDLIB_OSV_COUNT distinct stdlib OSV id(s) found, expected baseline of $STDLIB_OSV_BASELINE -- a new stdlib CVE has landed and must be reviewed before the baseline is bumped" >&2
-  jq -s -r '[.[] | select(.finding != null) | select(.finding.trace[0].module == "stdlib") | .finding.osv] | unique | .[]' "$OUT" | while read -r osv; do
-    SYMS=$(jq -s -r --arg osv "$osv" '[.[] | select(.finding != null) | select(.finding.osv == $osv) | select(.finding.trace[0].module == "stdlib") | (.finding.trace[0].package // "?") + "." + (.finding.trace[0].function // "?")] | unique | join(", ")' "$OUT")
-    echo "  OSV=$osv SYMBOL(S)=$SYMS" >&2
-  done
-  echo "::error::review the OSV id(s) above -- identify which is new versus the previously-reviewed baseline of $STDLIB_OSV_BASELINE, then bump STDLIB_OSV_BASELINE in this workflow" >&2
+# Stdlib drift detection, by OSV id (a set, not a count): a count misses one
+# CVE fixed and another landing in the same release, and a stale high count
+# lets new CVEs through silently. STDLIB_OSV_ACCEPTED lists the stdlib OSV
+# ids a maintainer has reviewed and accepted (space-separated). It is empty
+# on the go.mod toolchain, so ANY stdlib finding fails until it is reviewed
+# and either the toolchain is bumped or the id is added here with a reason.
+STDLIB_OSV_ACCEPTED=""
+NEW_STDLIB=0
+while read -r osv; do
+  [ -z "$osv" ] && continue
+  case " $STDLIB_OSV_ACCEPTED " in
+    *" $osv "*) ;;
+    *)
+      SYMS=$(jq -s -r --arg osv "$osv" '[.[] | select(.finding != null) | select(.finding.osv == $osv) | select(.finding.trace[0].module == "stdlib") | (.finding.trace[0].package // "?") + "." + (.finding.trace[0].function // "?")] | unique | join(", ")' "$OUT")
+      echo "::error::unreviewed stdlib vulnerability OSV=$osv SYMBOL(S)=$SYMS" >&2
+      NEW_STDLIB=1
+      ;;
+  esac
+done < <(jq -s -r '[.[] | select(.finding != null) | select(.finding.trace[0].module == "stdlib") | .finding.osv] | unique | .[]' "$OUT")
+if [ "$NEW_STDLIB" -ne 0 ]; then
+  echo "::error::bump the toolchain line in go.mod, or review and add the id(s) to STDLIB_OSV_ACCEPTED in scripts/govulncheck-gate.sh" >&2
   exit 1
-elif [ "$STDLIB_OSV_COUNT" -lt "$STDLIB_OSV_BASELINE" ]; then
-  echo "notice: stdlib OSV count ($STDLIB_OSV_COUNT) is below the baseline ($STDLIB_OSV_BASELINE) -- the baseline can be lowered"
 fi
 
 echo "::group::Known-accepted stdlib/toolchain findings (root cause: go.mod toolchain patch level; remediation = bump the toolchain line in go.mod)"

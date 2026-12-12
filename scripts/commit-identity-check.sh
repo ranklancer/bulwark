@@ -28,12 +28,17 @@
 # class-H unprovisioned shapes above stay rejected. Without this, every bot
 # PR (dependency updates included) failed this gate.
 set -euo pipefail
+# Byte-wise matching. Under a UTF-8 locale `grep -i` case-folds non-ASCII
+# letters (dotless i, long s) onto ASCII, so 'gıthub.com' would pass.
+export LC_ALL=C
 
 pattern='^(noreply@github\.com|[0-9]+\+[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9])*(\[bot\])?@users\.noreply\.github\.com)$'
 
 bad=0
+seen=0
 while read -r h ae ce; do
   [ -z "$h" ] && continue
+  seen=$((seen + 1))
   short="${h:0:7}"
   if ! printf '%s' "$ae" | grep -qiE "$pattern"; then
     echo "::error::commit ${short}: author email '${ae}' is not a GitHub noreply address" >&2
@@ -44,5 +49,7 @@ while read -r h ae ce; do
     bad=1
   fi
 done
+# Fail closed on an empty range: no commits checked is not a pass.
+[ "$seen" -gt 0 ] || { echo "::error::commit-identity check saw no commits" >&2; exit 1; }
 [ "$bad" -eq 0 ] || { echo "::error::commit-identity check FAILED" >&2; exit 1; }
 echo "commit-identity: OK"
