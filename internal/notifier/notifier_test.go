@@ -3,6 +3,7 @@ package notifier
 import (
 	"context"
 	"errors"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -154,5 +155,77 @@ func TestTitleFor_VariesByRiskAndAction(t *testing.T) {
 				t.Errorf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+func TestEvent_IsFailure(t *testing.T) {
+	cases := []struct {
+		name string
+		e    Event
+		want bool
+	}{
+		{"rolled back", Event{Action: types.ActionRolledBack, Risk: types.RiskSafe}, true},
+		{"apply failed", Event{Action: types.ActionFailed, Risk: types.RiskSafe}, true},
+		{"trust-gate blocked SAFE", Event{Action: types.ActionBlocked, Risk: types.RiskSafe}, true},
+		{"trust-gate blocked REVIEW", Event{Action: types.ActionBlocked, Risk: types.RiskReview}, true},
+		{"BREAKING classification is not a failure", Event{Action: types.ActionBlocked, Risk: types.RiskBreaking}, false},
+		{"auto-updated", Event{Action: types.ActionAutoUpdated, Risk: types.RiskSafe}, false},
+		{"needs review", Event{Action: types.ActionNeedsReview, Risk: types.RiskSafe}, false},
+		{"stack skipped", Event{Action: types.ActionStackSkipped, Risk: types.RiskSafe}, false},
+	}
+	for _, tc := range cases {
+		if got := tc.e.IsFailure(); got != tc.want {
+			t.Errorf("%s: IsFailure() = %v, want %v", tc.name, got, tc.want)
+		}
+	}
+}
+
+func TestDispatcher_FailureBypassesMinLevel(t *testing.T) {
+	n := &fakeNotifier{name: "review-only", min: types.RiskReview}
+	d := NewDispatcher([]Notifier{n}, nil, 0)
+	events := []Event{
+		{Container: "failed", Risk: types.RiskSafe, Action: types.ActionFailed},
+		{Container: "rolledback", Risk: types.RiskSafe, Action: types.ActionRolledBack},
+		{Container: "gate", Risk: types.RiskSafe, Action: types.ActionBlocked},
+		{Container: "routine", Risk: types.RiskSafe, Action: types.ActionAutoUpdated},
+	}
+	res := d.Dispatch(context.Background(), events)
+	if res[0].Sent != 3 || res[0].Skipped != 1 {
+		t.Fatalf("sent=%d skipped=%d, want 3/1 (routine SAFE must still be filtered)", res[0].Sent, res[0].Skipped)
+	}
+	for _, e := range n.gotEvts {
+		if e.Container == "routine" {
+			t.Errorf("routine SAFE success leaked past min_level")
+		}
+	}
+}
+
+func TestTitleFor_TrustGateBlockNotCalledBreaking(t *testing.T) {
+	got := titleFor(Event{Container: "web", Risk: types.RiskSafe, Action: types.ActionBlocked})
+	if strings.Contains(got, "BREAKING") {
+		t.Errorf("trust-gate block title %q must not say BREAKING", got)
+	}
+	if !strings.Contains(got, "blocked") {
+		t.Errorf("title %q should say blocked", got)
+	}
+	if f := titleFor(Event{Container: "web", Risk: types.RiskSafe, Action: types.ActionFailed}); !strings.Contains(f, "FAILED") {
+		t.Errorf("failed title %q", f)
+	}
+}
+
+func TestFailureReason_ScrubsAndTruncates(t *testing.T) {
+	if FailureReason(nil) != "" {
+		t.Error("nil error should give empty reason")
+	}
+	err := errors.New("pull: GET https://u:hunter2@example.com/v2/x?token=abc123&x=1 failed\npassword=s3cret")
+	got := FailureReason(err)
+	for _, bad := range []string{"hunter2", "abc123", "s3cret", "\n"} {
+		if strings.Contains(got, bad) {
+			t.Errorf("reason %q leaks/contains %q", got, bad)
+		}
+	}
+	long := FailureReason(errors.New(strings.Repeat("x", 1000)))
+	if len(long) > 320 {
+		t.Errorf("reason not truncated: %d", len(long))
 	}
 }

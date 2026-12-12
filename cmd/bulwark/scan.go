@@ -276,6 +276,17 @@ func filterByDedup(st *store.Store, events []notifier.Event, now time.Time, ttl 
 	kept := make([]notifier.Event, 0, len(events))
 	silenced := 0
 	for _, e := range events {
+		// Failure-class events (rolled back, apply failed, trust-gate block)
+		// bypass dedup entirely: an earlier "update available" for the same
+		// digest must never silence them, and a failure that recurs every
+		// cycle notifies every cycle until a human acts (retry backoff is a
+		// separate concern). Bypassing is simpler and safer than keying the
+		// dedup record on Action, which would still let an identical failure
+		// be silenced for the TTL.
+		if e.IsFailure() {
+			kept = append(kept, e)
+			continue
+		}
 		key, legacy := dedupKeyWithLegacy(e)
 		ok, err := st.ShouldNotifyOrLegacy(key, legacy, e.Risk, now, ttl)
 		if err != nil {
@@ -476,6 +487,12 @@ func filterByApproval(st *store.Store, events []notifier.Event, logger *slog.Log
 	kept := make([]notifier.Event, 0, len(events))
 	decided := 0
 	for _, e := range events {
+		// A decision silences "update available" noise, never an alarm: the
+		// rollback/failure/gate-block of an approved update must be seen.
+		if e.IsFailure() {
+			kept = append(kept, e)
+			continue
+		}
 		key := store.ApprovalKey{ContainerID: e.Container, RegistryDigest: e.RegistryDigest}
 		rec, err := st.LookupDecision(key)
 		if err != nil {

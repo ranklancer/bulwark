@@ -342,7 +342,14 @@ func eligibleForApply(r scanner.Result, st *store.Store) bool {
 
 // adjustEventActions overrides the Action field on events for which an
 // auto-apply attempt was made, so notifications show "Auto-updated" or
-// "ROLLBACK" instead of the default "Review needed".
+// "ROLLBACK" instead of the default "Review needed". Failure-class outcomes
+// (blocked by the trust gate, rolled back, failed without rolling back) also
+// get their reason prepended to the event Rationale so every channel's body
+// says why; the error text is scrubbed and truncated by notifier.FailureReason.
+//
+// A rollback that itself failed cannot be told apart yet: updater.Result has
+// no field for it (rollbackPreserved's return value is discarded), so it is
+// reported as an ordinary rollback.
 func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcome) {
 	for i, e := range events {
 		oc, ok := applyMap[e.Container]
@@ -352,14 +359,34 @@ func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcom
 		switch {
 		case oc.Blocked:
 			events[i].Action = types.ActionBlocked
+			events[i].Rationale = withFailureReason("Held by the deploy-time trust gate; the update was NOT applied.", e.Rationale)
 		case oc.StackSkipped:
 			events[i].Action = types.ActionStackSkipped
 		case oc.RolledBack:
 			events[i].Action = types.ActionRolledBack
+			events[i].Rationale = withFailureReason(failureLine("Update failed and was rolled back", oc.Err), e.Rationale)
 		case oc.Success:
 			events[i].Action = types.ActionAutoUpdated
+		case oc.Err != nil:
+			// Apply failed and did NOT roll back: the service may be down.
+			events[i].Action = types.ActionFailed
+			events[i].Rationale = withFailureReason(failureLine("Update failed and was NOT rolled back; check the service", oc.Err), e.Rationale)
 		}
 	}
+}
+
+func failureLine(prefix string, err error) string {
+	if reason := notifier.FailureReason(err); reason != "" {
+		return prefix + ": " + reason
+	}
+	return prefix + "."
+}
+
+func withFailureReason(reason, rationale string) string {
+	if rationale == "" {
+		return reason
+	}
+	return reason + "\n" + rationale
 }
 
 // pinnedRef returns the ref that must be verified and applied for this scan

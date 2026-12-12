@@ -12,6 +12,8 @@ import (
 	"errors"
 	"fmt"
 	"log/slog"
+	"regexp"
+	"strings"
 	"sync"
 	"time"
 
@@ -140,7 +142,10 @@ func (d *Dispatcher) dispatchOne(ctx context.Context, n Notifier, events []Event
 			filtered = append(filtered, e)
 			continue
 		}
-		if e.Risk < min {
+		// Failure-class events (rollback, failed apply, trust-gate block)
+		// are alarms: they bypass the channel's min_level so a SAFE update
+		// that goes wrong still reaches a review/breaking-only channel.
+		if e.Risk < min && !e.IsFailure() {
 			r.Skipped++
 			continue
 		}
@@ -197,7 +202,16 @@ func titleFor(e Event) string {
 	case types.ActionRolledBack:
 		prefix = "ROLLBACK"
 	case types.ActionBlocked:
-		prefix = "BREAKING update blocked"
+		// ActionBlocked is also used for the BREAKING risk class (from
+		// scan); only that case is a "BREAKING update". A SAFE/REVIEW
+		// update held by the deploy-time trust gate is not BREAKING.
+		if e.Risk == types.RiskBreaking {
+			prefix = "BREAKING update blocked"
+		} else {
+			prefix = "Update blocked by trust gate"
+		}
+	case types.ActionFailed:
+		prefix = "Update FAILED"
 	case types.ActionNeedsReview:
 		prefix = "Review needed"
 	case types.ActionStackSkipped:
@@ -211,6 +225,48 @@ func titleFor(e Event) string {
 	}
 	return fmt.Sprintf("%s: %s", prefix, e.Container)
 }
+
+// IsFailure reports whether e is a failure-class event: an update that was
+// rolled back, an apply that failed without rolling back, or an update held
+// by the deploy-time verify/trust gate. These are alarms and must always
+// reach every channel: they bypass min_level, dedup, the approval filter
+// and the digest buffer. This is the single predicate for that policy.
+//
+// ActionBlocked also appears for BREAKING-risk scan events (a classification,
+// not a failure; BREAKING already passes every min_level and is deduped like
+// any pending update). The trust gate only ever holds apply-eligible
+// (SAFE or approved REVIEW) updates, so Blocked below BREAKING is a gate hold.
+func (e Event) IsFailure() bool {
+	switch e.Action {
+	case types.ActionRolledBack, types.ActionFailed:
+		return true
+	case types.ActionBlocked:
+		return e.Risk != types.RiskBreaking
+	}
+	return false
+}
+
+// FailureReason renders err as a short single-line string safe to embed in a
+// notification body: URL credentials and common secret-bearing key=value
+// pairs are masked, whitespace is collapsed and the result is truncated.
+func FailureReason(err error) string {
+	if err == nil {
+		return ""
+	}
+	s := strings.Join(strings.Fields(err.Error()), " ")
+	s = urlUserinfoRe.ReplaceAllString(s, "${1}***@")
+	s = secretPairRe.ReplaceAllString(s, "${1}=***")
+	const maxLen = 300
+	if len(s) > maxLen {
+		s = s[:maxLen] + "..."
+	}
+	return s
+}
+
+var (
+	urlUserinfoRe = regexp.MustCompile(`(://)[^/\s@]+@`)
+	secretPairRe  = regexp.MustCompile(`(?i)\b(token|password|passwd|secret|api[_-]?key|authorization)=\S+`)
+)
 
 // SecurityLine returns a one-line security-urgency summary for rendering,
 // or "" when there is no security signal on this event.
