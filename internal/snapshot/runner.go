@@ -21,7 +21,8 @@ type ExecRunner struct{}
 
 // Run invokes name with args and returns combined stdout. On non-zero exit,
 // the error message includes the command line and stderr, both with
-// credentials redacted (see redactArgs).
+// credentials redacted (see redactArgs). The stdout returned alongside an
+// error is NOT scrubbed: callers must not log or surface it.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.Output()

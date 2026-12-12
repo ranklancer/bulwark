@@ -11,14 +11,25 @@ import (
 const redacted = "***"
 
 // urlUserinfo matches the userinfo part of any scheme://userinfo@ URL inside
-// a whitespace-delimited token. The match is greedy up to the LAST '@' of the
-// token so an unencoded '@' or '/' inside a password cannot end the match
-// early and leave the tail visible. A path that happens to contain '@' is
-// over-redacted, which is the safe direction.
+// a whitespace-delimited token of free text (stderr). The match is greedy up
+// to the LAST '@' of the token so an unencoded '@' or '/' inside a password
+// cannot end the match early and leave the tail visible. A path that happens
+// to contain '@' is over-redacted, which is the safe direction.
 var urlUserinfo = regexp.MustCompile(`([A-Za-z][A-Za-z0-9+.\-]*://)[^\s]*@`)
 
-// envAssign matches NAME=value arguments (env-style assignments).
-var envAssign = regexp.MustCompile(`^([A-Za-z_][A-Za-z0-9_]*)=(.*)$`)
+// argUserinfo is urlUserinfo for a single argv element. One element is one
+// token, so the userinfo may contain whitespace (restic rejects such a URL,
+// which is exactly when the error is logged).
+var argUserinfo = regexp.MustCompile(`(?s)([A-Za-z][A-Za-z0-9+.\-]*://)(.*)@`)
+
+// wholeAssign matches an argument that is entirely NAME=value or
+// --name=value; the whole value is taken, whatever it contains.
+var wholeAssign = regexp.MustCompile(`(?s)^(-{0,2}[A-Za-z_][A-Za-z0-9_.\-]*)=(.*)$`)
+
+// innerAssign matches key=value pairs embedded in a larger argument, as in an
+// rclone on-the-fly remote (rclone::s3,access_key_id=X,secret_access_key=Y:b)
+// or a -o option. The value ends at the next ',', ':' or whitespace.
+var innerAssign = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.\-]*)=([^,:\s]*)`)
 
 // sensitiveName reports whether a flag or variable name names a secret value.
 // Names ending in "file" (--password-file, RESTIC_PASSWORD_FILE) name a path,
@@ -36,62 +47,81 @@ func sensitiveName(name string) bool {
 	return false
 }
 
+// takesSecretValue reports whether a bare flag (no '=') is followed by a
+// secret value. Negated or "insecure" switches (--insecure-no-password,
+// --no-auth) are booleans and must not swallow the next argument.
+func takesSecretValue(flag string) bool {
+	n := strings.ToLower(strings.TrimLeft(flag, "-"))
+	if strings.HasPrefix(n, "no-") || strings.Contains(n, "-no-") || strings.Contains(n, "insecure") {
+		return false
+	}
+	return sensitiveName(flag)
+}
+
 // redactArgs returns a copy of args safe to put in an error message, plus the
 // secret values it removed so the caller can scrub them from other text (a
 // child process's stderr may echo them back). It redacts:
 //   - URL userinfo (restic's rest:https://user:pass@host/ repositories),
 //   - the value of a sensitive flag, as "--flag value" or "--flag=value",
-//   - the value of a sensitive NAME=value assignment.
+//   - the value of a sensitive NAME=value assignment, whole or embedded
+//     (rclone on-the-fly remotes, -o key=value options).
 func redactArgs(args []string) ([]string, []string) {
 	out := make([]string, len(args))
 	var secrets []string
 	for i := 0; i < len(args); i++ {
 		a := args[i]
-		switch {
-		case strings.HasPrefix(a, "-") && strings.Contains(a, "="):
-			name, val, _ := strings.Cut(a, "=")
-			if sensitiveName(name) {
-				secrets = append(secrets, val)
-				out[i] = name + "=" + redacted
-				continue
-			}
-		case strings.HasPrefix(a, "-") && sensitiveName(a) && i+1 < len(args):
+		if m := wholeAssign.FindStringSubmatch(a); m != nil && sensitiveName(m[1]) {
+			secrets = append(secrets, m[2])
+			out[i] = m[1] + "=" + redacted
+			continue
+		}
+		if strings.HasPrefix(a, "-") && !strings.Contains(a, "=") && takesSecretValue(a) && i+1 < len(args) {
 			out[i] = a
 			i++
 			secrets = append(secrets, args[i])
 			out[i] = redacted
 			continue
-		case envAssign.MatchString(a):
-			m := envAssign.FindStringSubmatch(a)
-			if sensitiveName(m[1]) {
-				secrets = append(secrets, m[2])
-				out[i] = m[1] + "=" + redacted
-				continue
-			}
 		}
 		secrets = append(secrets, userinfoSecrets(a)...)
-		out[i] = urlUserinfo.ReplaceAllString(a, "${1}"+redacted+"@")
+		a = argUserinfo.ReplaceAllString(a, "${1}"+redacted+"@")
+		a = innerAssign.ReplaceAllStringFunc(a, func(kv string) string {
+			m := innerAssign.FindStringSubmatch(kv)
+			if !sensitiveName(m[1]) {
+				return kv
+			}
+			secrets = append(secrets, m[2])
+			return m[1] + "=" + redacted
+		})
+		out[i] = a
 	}
 	return out, secrets
 }
 
-// userinfoSecrets returns every userinfo string in s, and the password half
-// of each, in both raw and percent-decoded form, so a child process that
-// prints the decoded credential is scrubbed too.
-func userinfoSecrets(s string) []string {
+// minBareUser is the shortest user-only userinfo (no password) scrubbed as a
+// bare word from free text. A short user name like "backup" is not a secret
+// and would mangle the message; a long one is likely a token used as the user.
+const minBareUser = 16
+
+// userinfoSecrets returns the userinfo of a URL in arg, and its password half,
+// in raw, percent-decoded and percent-encoded forms, so a child process that
+// prints any of those is scrubbed too.
+func userinfoSecrets(arg string) []string {
+	m := argUserinfo.FindStringSubmatch(arg)
+	if m == nil {
+		return nil
+	}
+	ui := m[2]
+	var cands []string
+	if _, pw, ok := strings.Cut(ui, ":"); ok {
+		cands = append(cands, ui, pw)
+	} else if len(ui) >= minBareUser {
+		cands = append(cands, ui)
+	}
 	var out []string
-	for _, m := range urlUserinfo.FindAllStringSubmatchIndex(s, -1) {
-		// m[3] is the end of the scheme group; the match ends with '@'.
-		ui := s[m[3] : m[1]-1]
-		cands := []string{ui}
-		if _, pw, ok := strings.Cut(ui, ":"); ok {
-			cands = append(cands, pw)
-		}
-		for _, c := range cands {
-			out = append(out, c)
-			if dec, err := url.PathUnescape(c); err == nil && dec != c {
-				out = append(out, dec)
-			}
+	for _, c := range cands {
+		out = append(out, c, url.PathEscape(c), url.QueryEscape(c))
+		if dec, err := url.PathUnescape(c); err == nil {
+			out = append(out, dec)
 		}
 	}
 	return out

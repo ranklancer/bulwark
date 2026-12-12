@@ -55,6 +55,16 @@ func TestRedactArgs(t *testing.T) {
 			[]string{"RESTIC_PASSWORD_FILE=/run/secrets/restic"}},
 		{"plain args untouched", []string{"snapshot", "-r", "tank/data@bulwark-x"}, []string{"snapshot", "-r", "tank/data@bulwark-x"}},
 		{"dangling sensitive flag", []string{"--password"}, []string{"--password"}},
+		{"rclone on-the-fly remote", []string{"--repo", "rclone::s3,access_key_id=AKIDEXAMPLE,secret_access_key=SEKRIT:bucket"},
+			[]string{"--repo", "rclone::s3,access_key_id=***,secret_access_key=***:bucket"}},
+		{"rclone sftp pass", []string{"rclone::sftp,host=h.example.com,user=u,pass=OBSC:/srv"},
+			[]string{"rclone::sftp,host=h.example.com,user=u,pass=***:/srv"}},
+		{"-o option", []string{"-o", "s3.secret-key=ZZZ", "-o", "s3.region=x"},
+			[]string{"-o", "s3.secret-key=***", "-o", "s3.region=x"}},
+		{"whitespace in userinfo", []string{"rest:https://u:pa ss\nword@h.example.com/"},
+			[]string{"rest:https://***@h.example.com/"}},
+		{"boolean sensitive switch keeps next arg", []string{"--insecure-no-password", "backup", "/srv"},
+			[]string{"--insecure-no-password", "backup", "/srv"}},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -77,6 +87,24 @@ func TestScrubRemovesEchoedSecrets(t *testing.T) {
 	}
 	if !strings.Contains(got, "backup.example.com") {
 		t.Errorf("scrub removed non-secret context: %s", got)
+	}
+}
+
+func TestScrubDoesNotMangleNonSecrets(t *testing.T) {
+	// A short user-only userinfo is not a secret; "backup" must survive.
+	_, secrets := redactArgs([]string{"--repo", "rest:https://backup@h.example.com/", "backup", "/srv"})
+	got := scrub("restic backup /srv failed", secrets)
+	if got != "restic backup /srv failed" {
+		t.Errorf("scrub mangled non-secret text: %q", got)
+	}
+}
+
+func TestScrubCatchesReencodedPassword(t *testing.T) {
+	// argv holds the raw '@'; the child prints the percent-encoded form.
+	_, secrets := redactArgs([]string{"rest:https://u:p@ss-word-x@h.example.com/"})
+	got := scrub("auth failed for p%40ss-word-x and p@ss-word-x", secrets)
+	if strings.Contains(got, "ss-word-x") {
+		t.Errorf("scrub kept an encoded form of the password: %q", got)
 	}
 }
 
