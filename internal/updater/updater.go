@@ -10,9 +10,14 @@
 //  7. Wait for health check to pass within HealthTimeout (or for a grace
 //     period if no HEALTHCHECK is configured).
 //  8. On health success: remove the old container.
-//  9. On health failure: stop and remove the new container, rename the old
-//     back to its original name, start it. The user is no worse off than
-//     before the attempt.
+//  9. On health failure: stop and remove the new container, restore the
+//     data snapshot, rename the old back to its original name, start it.
+//
+// Every attempt ends in exactly one Outcome. A rollback is reported as
+// OutcomeRolledBack only when every step of it succeeded; anything less is
+// OutcomeRollbackFailed, and the old container is never started on data
+// whose restore failed. A failed stop or rename restarts the old container
+// and reports OutcomeStopFailedRestored once it is confirmed running.
 //
 // Snapshots, hooks, and Compose-aware multi-container coordination are
 // out of scope for this package — they layer on top via callers.
@@ -98,6 +103,57 @@ type Updater struct {
 	Verify Verifier
 }
 
+// Outcome is the single, truthful result class of one update attempt.
+// Callers must treat every Outcome other than OutcomeApplied as a failure;
+// only OutcomeApplied and OutcomeRolledBack leave the container in a known
+// good state.
+type Outcome string
+
+const (
+	// OutcomeApplied: the new container is running and passed health.
+	OutcomeApplied Outcome = "applied"
+	// OutcomeFailed: the attempt stopped before any container was touched
+	// (inspect, verify, pre-update hook, pull or snapshot failed). Nothing
+	// needed undoing.
+	OutcomeFailed Outcome = "failed"
+	// OutcomeRolledBack: the new container failed and every rollback step
+	// succeeded: new container removed, data snapshot (if any) restored,
+	// old container renamed back and confirmed running.
+	OutcomeRolledBack Outcome = "rolled_back"
+	// OutcomeRollbackFailed: a recovery step failed. The service may be
+	// down, running under its preserved name, or deliberately left stopped
+	// because its data could not be restored. Needs a human.
+	OutcomeRollbackFailed Outcome = "rollback_failed"
+	// OutcomeStopFailedRestored: stopping or renaming the old container
+	// failed before the new one was created; the old container was
+	// restarted and confirmed running. The update did not happen.
+	OutcomeStopFailedRestored Outcome = "stop_failed_restored"
+)
+
+// ErrRollbackFailed is wrapped into Result.Err whenever Outcome is
+// OutcomeRollbackFailed, so callers can test for it with errors.Is.
+var ErrRollbackFailed = errors.New("rollback failed")
+
+// RestoreTimeouter is implemented by a snapshot.Backend that knows how long
+// its Restore may legitimately take (a restic restore of a large tree takes
+// far longer than a ZFS rollback). The updater gives the restore that long
+// on a deadline of its own, separate from the container steps of the
+// rollback. Backends that do not implement it get DefaultRestoreTimeout.
+type RestoreTimeouter interface {
+	RestoreTimeout() time.Duration
+}
+
+// DefaultRestoreTimeout bounds a data restore whose backend declares no
+// timeout of its own. It is generous on purpose: killing a restore part way
+// leaves the data half restored, which is worse than waiting.
+const DefaultRestoreTimeout = 2 * time.Hour
+
+// recoveryTimeout bounds each group of container steps taken to recover
+// from a failure (restart after a failed stop, the container half of a
+// rollback, the rollback hook). It runs on a fresh context, so a cancelled
+// caller context cannot strand the service mid-recovery.
+const recoveryTimeout = 60 * time.Second
+
 // Verifier is the trust-engine surface the updater consumes to gate a pull before
 // it happens. It is satisfied by *verify.Gate.
 type Verifier interface {
@@ -111,11 +167,19 @@ type Result struct {
 	OldImage       string
 	NewImage       string
 	HealthStatus   docker.HealthStatus
-	RolledBack     bool
+
+	// Outcome is the authoritative result class; see the Outcome constants.
+	Outcome Outcome
+
+	// RolledBack is true only for OutcomeRolledBack: the rollback completed
+	// cleanly. A rollback that was attempted but failed is
+	// OutcomeRollbackFailed with RolledBack false.
+	RolledBack bool
 
 	// SnapshotID is the ID of the pre-update filesystem snapshot, when
 	// one was taken. On success it has been destroyed; on rollback it has
-	// been restored. Always empty when no Snapshots backend was active or
+	// been restored (or, for OutcomeRollbackFailed, kept for a manual
+	// restore). Always empty when no Snapshots backend was active or
 	// no SnapshotTarget was supplied.
 	SnapshotID string
 
@@ -179,7 +243,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	if hookRunner == nil {
 		hookRunner = hooks.ExecRunner{}
 	}
-	res := Result{NewImage: targetImage}
+	res := Result{NewImage: targetImage, Outcome: OutcomeFailed}
 
 	// --- 2. Inspect first (we need OldImage for the pre-update hook) ------
 	insp, err := u.Docker.InspectContainer(ctx, containerID)
@@ -317,44 +381,40 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// --- 3. Stop the old container -----------------------------------------
 	logger.Info("updater: stopping old container", "container", originalName, "id", insp.ID)
 	if err := u.Docker.StopContainer(ctx, insp.ID, u.StopTimeoutSec); err != nil {
-		res.Err = fmt.Errorf("stop old: %w", err)
-		// We've taken a snapshot but haven't recreated; clean it up so we
-		// don't leak resources on retried updates.
-		u.tryDestroySnapshot(ctx, &res, logger)
+		// The stop may have got part way (a client timeout, a cancelled
+		// context, a daemon error): the old container can be down. Restart
+		// it and confirm it runs. The data was not touched by the new image,
+		// so the snapshot is not needed; destroy it so it doesn't leak.
+		u.recoverBeforeCreate(&res, insp.ID, originalName, fmt.Errorf("stop old: %w", err), logger)
 		return res
 	}
 
 	// --- 4. Rename old to preserve it for rollback -------------------------
 	preservedName := originalName + "-bulwark-old"
 	if err := u.Docker.RenameContainer(ctx, insp.ID, preservedName); err != nil {
-		// Try to start the old container back up so we don't leave it stopped.
-		_ = u.Docker.StartContainer(ctx, insp.ID)
-		res.Err = fmt.Errorf("rename old: %w", err)
+		u.recoverBeforeCreate(&res, insp.ID, originalName, fmt.Errorf("rename old: %w", err), logger)
 		return res
 	}
 
 	// --- 5. Create the new container ---------------------------------------
 	createCfg, err := docker.NewCreateConfigFromInspect(insp, targetImage)
 	if err != nil {
-		_ = u.rollbackPreserved(ctx, insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
-		res.RolledBack = true
-		res.Err = fmt.Errorf("build create config: %w", err)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		finishRollback(&res, fmt.Errorf("build create config: %w", err), rbErr)
 		return res
 	}
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
-		_ = u.rollbackPreserved(ctx, insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
-		res.RolledBack = true
-		res.Err = fmt.Errorf("create new: %w", err)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		finishRollback(&res, fmt.Errorf("create new: %w", err), rbErr)
 		return res
 	}
 	res.NewContainerID = newID
 
 	// --- 6. Start the new container ----------------------------------------
 	if err := u.Docker.StartContainer(ctx, newID); err != nil {
-		_ = u.rollbackPreserved(ctx, insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
-		res.RolledBack = true
-		res.Err = fmt.Errorf("start new: %w", err)
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		finishRollback(&res, fmt.Errorf("start new: %w", err), rbErr)
 		return res
 	}
 
@@ -368,13 +428,12 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	healthy, finalStatus, healthErr := u.waitForHealthy(ctx, newID, graceOverride)
 	res.HealthStatus = finalStatus
 	if !healthy {
-		_ = u.rollbackPreserved(ctx, insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
-		res.RolledBack = true
+		cause := fmt.Errorf("health check failed: status=%s", finalStatus)
 		if healthErr != nil {
-			res.Err = fmt.Errorf("health: %w", healthErr)
-		} else {
-			res.Err = fmt.Errorf("health check failed: status=%s", finalStatus)
+			cause = fmt.Errorf("health: %w", healthErr)
 		}
+		rbErr := u.rollbackPreserved(insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
+		finishRollback(&res, cause, rbErr)
 		return res
 	}
 
@@ -395,8 +454,83 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		hctx.NewDigest = "" // populated by callers when known
 		hooks.Invoke(ctx, hookRunner, opts.PostUpdateHook, hctx, logger)
 	}
+	res.Outcome = OutcomeApplied
 	logger.Info("updater: update applied", "container", originalName, "new_id", newID, "old_id", insp.ID)
 	return res
+}
+
+// finishRollback records the truthful outcome of a rollback triggered by
+// cause. Only a rollback with no errors is OutcomeRolledBack.
+func finishRollback(res *Result, cause, rbErr error) {
+	if rbErr == nil {
+		res.Outcome = OutcomeRolledBack
+		res.RolledBack = true
+		res.Err = cause
+		return
+	}
+	res.Outcome = OutcomeRollbackFailed
+	res.RolledBack = false
+	res.Err = fmt.Errorf("%w; %w: %w", cause, ErrRollbackFailed, rbErr)
+}
+
+// recoverBeforeCreate handles a failure to stop or rename the old container,
+// before any new container exists. It runs on a fresh context (the caller's
+// may be the very thing that was cancelled), restarts the old container,
+// confirms it is running, and destroys the snapshot, which nothing has
+// written past.
+func (u *Updater) recoverBeforeCreate(res *Result, oldID, name string, cause error, logger *slog.Logger) {
+	ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+	defer cancel()
+	logger.Warn("updater: could not take old container out of service; restarting it",
+		"container", name, "id", oldID, "err", cause)
+	u.tryDestroySnapshot(ctx, res, logger)
+	if err := u.startAndConfirm(ctx, oldID); err != nil {
+		res.Outcome = OutcomeRollbackFailed
+		res.Err = fmt.Errorf("%w; %w: old container %s may be down: %w", cause, ErrRollbackFailed, name, err)
+		logger.Error("updater: old container could not be restarted; service may be down",
+			"container", name, "id", oldID, "err", err)
+		return
+	}
+	res.Outcome = OutcomeStopFailedRestored
+	res.Err = cause
+}
+
+// startAndConfirm starts a container and confirms through inspect that it
+// is running. A start the daemon accepts (including 304 Not Modified for a
+// container it is still stopping) is not proof the service is up.
+func (u *Updater) startAndConfirm(ctx context.Context, id string) error {
+	if err := u.Docker.StartContainer(ctx, id); err != nil {
+		return fmt.Errorf("start old: %w", err)
+	}
+	insp, err := u.Docker.InspectContainer(ctx, id)
+	if err != nil {
+		return fmt.Errorf("start old: confirm running: %w", err)
+	}
+	if insp == nil || !insp.Running {
+		return errors.New("start old: container is not running after start")
+	}
+	return nil
+}
+
+// recoveryTimeout is the per-phase bound for recovery container steps. It
+// covers the stop grace period on top of the fixed budget, so a stop of
+// the new container is not cut short by its own deadline.
+func (u *Updater) recoveryTimeout() time.Duration {
+	if u.StopTimeoutSec > 0 {
+		return recoveryTimeout + time.Duration(u.StopTimeoutSec)*time.Second
+	}
+	return recoveryTimeout
+}
+
+// restoreTimeout is the deadline for a data restore: the backend's own
+// declaration when it makes one, else DefaultRestoreTimeout.
+func (u *Updater) restoreTimeout() time.Duration {
+	if rt, ok := u.Snapshots.(RestoreTimeouter); ok {
+		if d := rt.RestoreTimeout(); d > 0 {
+			return d
+		}
+	}
+	return DefaultRestoreTimeout
 }
 
 // trimHookOutput is a tiny helper for surfacing hook stdout/stderr in
@@ -428,59 +562,103 @@ func (u *Updater) tryDestroySnapshot(ctx context.Context, res *Result, logger *s
 	}
 }
 
-// rollbackPreserved reverses a partially-completed update. The new
-// container (if created) is removed; the filesystem snapshot (if taken)
-// is restored; the preserved old container is renamed back to its
-// original name and started; finally the rollback hook (if any) fires.
+// rollbackPreserved reverses a partially-completed update and returns nil
+// only when every step succeeded. Steps, in order:
 //
-// Order matters: restore the FS snapshot BEFORE starting the old container
-// so it sees the rolled-back state of its volumes. The old container itself
-// is unchanged by the snapshot restore — we're rolling back the data.
-func (u *Updater) rollbackPreserved(ctx context.Context, oldID, originalName, preservedName, newID, snapshotID string, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
+//  1. Stop and remove the new container (if created). If it cannot be
+//     removed, stop: it may still hold the name and the data, so restoring
+//     under it or starting a second instance on the same data is worse
+//     than leaving the service down for a human.
+//  2. Restore the data snapshot (if taken), on a deadline of its own
+//     (restoreTimeout), before the old container can see the data.
+//  3. Rename the old container back to its original name.
+//  4. Start the old container and confirm it runs, but ONLY if its data
+//     was restored (or no snapshot was involved). An old container is never
+//     started on data the new image may have migrated: it stays stopped,
+//     under its original name, and the snapshot is kept for a manual
+//     restore. If only the rename failed, it is started under its
+//     preserved name so the service is up, and the error says so.
+//  5. Fire the rollback hook, whatever happened, so on-call hears of it.
+//
+// Every phase runs on a fresh context, never the caller's: rollback must
+// complete even when the update's own context was cancelled.
+func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, snapshotID string, hctx hooks.Context, rollbackHook string, hookRunner hooks.Runner, logger *slog.Logger) error {
 	logger.Warn("updater: rolling back", "old_id", oldID, "new_id", newID, "snapshot", snapshotID)
 
-	// Use a fresh context with a generous timeout so an outer cancellation
-	// doesn't strand us mid-rollback. Rollback must complete even on
-	// shutdown — we'd rather hold up exit by a few seconds than leave a
-	// container in an indeterminate state.
-	rbCtx, cancel := context.WithTimeout(context.Background(), 60*time.Second)
-	defer cancel()
-
 	var rbErrs []string
-	if newID != "" {
-		if err := u.Docker.StopContainer(rbCtx, newID, u.StopTimeoutSec); err != nil {
-			rbErrs = append(rbErrs, "stop new: "+err.Error())
-		}
-		if err := u.Docker.RemoveContainer(rbCtx, newID, true); err != nil {
-			rbErrs = append(rbErrs, "remove new: "+err.Error())
-		}
-	}
-	if u.Snapshots != nil && snapshotID != "" {
-		if err := u.Snapshots.Restore(rbCtx, snapshotID); err != nil {
-			rbErrs = append(rbErrs, "restore snapshot: "+err.Error())
-		} else {
-			logger.Info("updater: filesystem snapshot restored", "id", snapshotID)
-		}
-	}
-	if err := u.Docker.RenameContainer(rbCtx, oldID, originalName); err != nil {
-		rbErrs = append(rbErrs, "rename old back: "+err.Error())
-	}
-	if err := u.Docker.StartContainer(rbCtx, oldID); err != nil {
-		rbErrs = append(rbErrs, "start old: "+err.Error())
+	fail := func(format string, args ...any) {
+		rbErrs = append(rbErrs, fmt.Sprintf(format, args...))
 	}
 
-	// Rollback hook fires AFTER the old container is back online — gives
-	// users a clean signal that the rollback completed (page on-call,
-	// log to a tracking system, etc.). Failures here are non-fatal; we've
-	// already done the dangerous part.
-	if rollbackHook != "" && hookRunner != nil {
-		hctx.Action = hooks.ActionRollback
-		hctx.SnapshotID = snapshotID
-		hooks.Invoke(rbCtx, hookRunner, rollbackHook, hctx, logger)
+	// Phase 1: take the new container away. Its own context, sized to the
+	// stop grace period, so a slow stop cannot eat the restore's budget.
+	newGone := true
+	if newID != "" {
+		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		if err := u.Docker.StopContainer(ctx, newID, u.StopTimeoutSec); err != nil {
+			// Not fatal on its own: a forced remove kills it anyway.
+			logger.Warn("updater: rollback: stop new failed; forcing removal", "new_id", newID, "err", err)
+		}
+		if err := u.Docker.RemoveContainer(ctx, newID, true); err != nil {
+			newGone = false
+			fail("remove new: %v", err)
+		}
+		cancel()
+	}
+
+	switch {
+	case !newGone:
+		fail("old container left stopped under %s: the new container may still be running; snapshot %q not restored", preservedName, snapshotID)
+	default:
+		dataOK := true
+		// Phase 2: data restore, on its own deadline (H6).
+		if u.Snapshots != nil && snapshotID != "" {
+			ctx, cancel := context.WithTimeout(context.Background(), u.restoreTimeout())
+			if err := u.Snapshots.Restore(ctx, snapshotID); err != nil {
+				dataOK = false
+				fail("restore snapshot: %v", err)
+			} else {
+				logger.Info("updater: filesystem snapshot restored", "id", snapshotID)
+			}
+			cancel()
+		}
+
+		// Phase 3: rename back and (only on good data) start.
+		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+		runningAs := originalName
+		if err := u.Docker.RenameContainer(ctx, oldID, originalName); err != nil {
+			runningAs = preservedName
+			fail("rename old back: %v", err)
+		}
+		if dataOK {
+			if err := u.startAndConfirm(ctx, oldID); err != nil {
+				fail("%v", err)
+			} else if runningAs != originalName {
+				fail("old container is running under %s, not %s", preservedName, originalName)
+			}
+		} else {
+			fail("old container left stopped as %s: its data could not be restored; restore snapshot %q by hand before starting it", runningAs, snapshotID)
+		}
+		cancel()
 	}
 
 	if len(rbErrs) > 0 {
-		return fmt.Errorf("rollback errors: %s", strings.Join(rbErrs, "; "))
+		logger.Error("updater: ROLLBACK FAILED", "old_id", oldID, "new_id", newID, "snapshot", snapshotID, "errors", strings.Join(rbErrs, "; "))
+	}
+
+	// Phase 4: the rollback hook fires whether or not the rollback worked;
+	// a failed rollback is exactly when on-call most needs the signal.
+	// Failures here are logged and non-fatal.
+	if rollbackHook != "" && hookRunner != nil {
+		ctx, cancel := context.WithTimeout(context.Background(), recoveryTimeout)
+		hctx.Action = hooks.ActionRollback
+		hctx.SnapshotID = snapshotID
+		hooks.Invoke(ctx, hookRunner, rollbackHook, hctx, logger)
+		cancel()
+	}
+
+	if len(rbErrs) > 0 {
+		return errors.New(strings.Join(rbErrs, "; "))
 	}
 	return nil
 }
