@@ -65,6 +65,9 @@ func pinAll(t *testing.T, st *store.Store, fd *fakeDocker, fr *fakeRegistry) {
 func pinResults(t *testing.T, st *store.Store, results []scanner.Result) {
 	t.Helper()
 	for _, r := range results {
+		if r.RegistryDigest == "" {
+			continue // nothing to pin (skipped or unresolved)
+		}
 		if err := st.RecordDecision(store.ApprovalRecord{
 			ApprovalKey: store.ApprovalKey{ContainerID: r.Container.Name, RegistryDigest: r.RegistryDigest},
 			Decision:    store.DecisionApproved,
