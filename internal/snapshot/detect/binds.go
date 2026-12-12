@@ -157,8 +157,17 @@ func (t *MountTable) resolveBind(source, fsType string) (r resolved, found bool)
 	if !ok || t.onRootFilesystem(m) || (fsType != "" && m.FSType != fsType) {
 		return resolved{}, false
 	}
+	// Another mount at or below the matched mountpoint that holds the
+	// bind (including one mounted on top of the dataset's own path, or a
+	// second snapshot-capable row at the same path) means the data may
+	// not be in the matched mount.
 	for _, o := range t.other {
-		if pathContains(o, clean) && len(o) > len(m.MountPoint) {
+		if pathContains(o, clean) && len(o) >= len(m.MountPoint) {
+			return resolved{}, true
+		}
+	}
+	for _, a := range t.all {
+		if a.MountPoint == m.MountPoint && (a.Source != m.Source || a.FSType != m.FSType) {
 			return resolved{}, true
 		}
 	}
@@ -216,7 +225,7 @@ func (t *MountTable) coversOtherFilesystem(src string, target resolved, fsType s
 		}
 	}
 	for _, o := range t.other {
-		if o != src && pathContains(src, o) {
+		if pathContains(src, o) {
 			return true
 		}
 	}

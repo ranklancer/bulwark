@@ -486,3 +486,22 @@ func TestResolveTarget_HiddenHoldersRefuse(t *testing.T) {
 		t.Errorf("sibling of nested nfs: got %q, %v", got, err)
 	}
 }
+
+// A filesystem mounted on top of the dataset's own path holds the data,
+// not the dataset under it.
+func TestResolveTarget_OverMountRefuses(t *testing.T) {
+	tbl := NewMountTable([]Mount{{Source: "tank/apps/app", MountPoint: "/mnt/tank/apps/app", FSType: "zfs"}})
+	tbl.other = []string{"/mnt/tank/apps/app"}
+	for _, p := range []string{"/mnt/tank/apps/app", "/mnt/tank/apps/app/data"} {
+		if _, err := ResolveTarget([]BindMount{{Source: p}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+			t.Errorf("%s: err = %v, want ErrAmbiguousTarget", p, err)
+		}
+	}
+	tbl = NewMountTable([]Mount{
+		{Source: "tank/apps/app", MountPoint: "/mnt/tank/apps/app", FSType: "zfs"},
+		{Source: "/dev/sdb", MountPoint: "/mnt/tank/apps/app", FSType: "btrfs"},
+	})
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/app/x"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Errorf("stacked zfs+btrfs: err = %v, want ErrAmbiguousTarget", err)
+	}
+}
