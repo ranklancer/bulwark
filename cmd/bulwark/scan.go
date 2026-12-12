@@ -25,6 +25,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/snapshot"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/internal/verify"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -75,7 +76,7 @@ Flags:`)
 	concurrency := fs.Int("concurrency", 4, "number of containers to inspect in parallel")
 	noColor := fs.Bool("no-color", false, "disable ANSI colour codes in text output")
 	notify := fs.Bool("notify", false, "after scanning, dispatch notifications to channels enabled in config")
-	apply := fs.Bool("apply", false, "auto-apply qualifying updates: SAFE always, plus REVIEW updates that have been approved via `bulwark queue approve`. BREAKING never auto-applies.")
+	apply := fs.Bool("apply", false, "auto-apply qualifying updates: digests approved via `bulwark queue approve`, plus SAFE updates with a verified trusted signature. Every candidate must clear the verify gate (on by default with --apply). BREAKING never auto-applies.")
 	dryRun := fs.Bool("dry-run", false, "with --apply, log what would be applied without actually pulling/recreating containers")
 	healthTimeout := fs.Duration("health-timeout", 60*time.Second, "how long to wait for the recreated container to become healthy before rolling back")
 	dataDir := fs.String("data-dir", os.Getenv("BULWARK_DATA_DIR"), "directory for persistent state (notification dedup, scan history)")
@@ -192,6 +193,7 @@ Flags:`)
 	}
 
 	var upd *updater.Updater
+	var verifyGate *verify.Gate
 	if *apply {
 		// dockerClient is api.DockerInspector / scanner.DockerLister — for
 		// apply we also need the write methods, which only the concrete
@@ -216,9 +218,11 @@ Flags:`)
 			// verify-before-pull (the verify-before-pull design): --apply must respect the same trust
 			// gate the daemon uses; without this, scan --apply would silently
 			// pull unverified images.
-			if err := attachVerifyGate(upd, loaded); err != nil {
+			g, err := attachVerifyGate(upd, loaded, logger)
+			if err != nil {
 				return fmt.Errorf("scan: verify: %w", err)
 			}
+			verifyGate = g
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {
@@ -237,6 +241,7 @@ Flags:`)
 		DryRun:             *dryRun,
 		MaintenanceWindows: parseMaintenanceWindows(loaded, logger),
 		DigestBuffer:       deps.DigestBuffer,
+		Gate:               verifyGate,
 		Now:                now,
 		Logger:             logger,
 		All:                *all,
@@ -371,13 +376,21 @@ func buildSnapshotBackend(loaded *config.Config, cs *configstore.Store, logger *
 //
 // Decisions take priority over TTL dedup: an approved or rejected
 // (container, digest) is silenced forever, not just within a window.
-func filterByApproval(st *store.Store, events []notifier.Event, logger *slog.Logger) ([]notifier.Event, int) {
+func filterByApproval(st *store.Store, events []notifier.Event, applied map[string]applyOutcome, logger *slog.Logger) ([]notifier.Event, int) {
 	if st == nil {
 		return events, 0
 	}
 	kept := make([]notifier.Event, 0, len(events))
 	decided := 0
 	for _, e := range events {
+		// An apply attempt was made this cycle (applied, rolled back,
+		// blocked, stack-skipped). That outcome is news even though a human
+		// approved the digest: every auto-apply of an unsigned image is an
+		// approved one, so silencing here would hide rollbacks.
+		if _, ok := applied[e.Container]; ok {
+			kept = append(kept, e)
+			continue
+		}
 		key := store.ApprovalKey{ContainerID: e.Container, RegistryDigest: e.RegistryDigest}
 		rec, err := st.LookupDecision(key)
 		if err != nil {
@@ -758,19 +771,34 @@ func isLikelyTTY(w io.Writer) bool {
 	return info.Mode()&os.ModeCharDevice != 0
 }
 
-// attachVerifyGate wires the verify-before-pull trust gate onto upd when the
-// config enables verification, so `scan --apply` cannot silently bypass the
-// gate the daemon uses. It is a no-op when upd or loaded is nil or when
-// verification is disabled, and fails closed (returns the error) on a broken
-// gate build.
-func attachVerifyGate(upd *updater.Updater, loaded *config.Config) error {
-	if upd == nil || loaded == nil || !loaded.Verify.Enabled {
-		return nil
+// attachVerifyGate wires the verify-before-pull trust gate onto upd for
+// `scan --apply`, using the same rule as the daemon: on unless the config says
+// verify.enabled: false (then a loud warning, and only pinned updates apply).
+// It returns the gate so the deploy-time eligibility check sees the same
+// policy. A nil config means the built-in defaults. It fails closed (returns
+// the error) on a broken verify block or gate build.
+func attachVerifyGate(upd *updater.Updater, loaded *config.Config, logger *slog.Logger) (*verify.Gate, error) {
+	if upd == nil {
+		return nil, nil
 	}
-	gate, err := buildVerifyGate(loaded)
+	cfg := loaded
+	if cfg == nil {
+		cfg = config.Defaults()
+	}
+	warning, err := cfg.ApplyVerifyDefaults(true)
 	if err != nil {
-		return err
+		return nil, err
+	}
+	if warning != "" {
+		logger.Warn("scan: !!! " + warning)
+	}
+	if !cfg.Verify.Enabled {
+		return nil, nil
+	}
+	gate, err := buildVerifyGate(cfg)
+	if err != nil {
+		return nil, err
 	}
 	upd.Verify = gate
-	return nil
+	return gate, nil
 }

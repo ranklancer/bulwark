@@ -119,6 +119,7 @@ func TestScanApply_VerifyEnabled_UsesDigestPinnedRef(t *testing.T) {
 		StartupGrace:   1 * time.Millisecond,
 	}
 
+	pinAll(t, st, fd, fr)
 	deps := scanDeps{
 		Docker:    fd,
 		Registry:  fr,
@@ -399,6 +400,7 @@ func TestScanApply_SelfPinningLoop_SecondCycleTargetsFreshDigest(t *testing.T) {
 		StartupGrace:   1 * time.Millisecond,
 	}
 
+	pinAll(t, st, fd, fr)
 	deps := scanDeps{
 		Docker:    fd,
 		Registry:  fr,

@@ -140,7 +140,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 			// Dry-run: log what would be applied; produce synthetic
 			// success outcomes so the notification path renders the
 			// "Auto-updated" framing operators expect to inspect.
-			res.Applies = applyEligibleDryRun(applyResults, cfg.Store, logger)
+			res.Applies = applyEligibleDryRun(applyResults, cfg.Store, cfg.Gate, logger)
 		default:
 			res.Applies = applyEligibleUpdates(ctx, applyResults, cfg.Updater, cfg.Store, cfg.Events, logger, cfg.Gate, cfg.Metrics, cfg.SnapshotOverrides)
 		}
@@ -155,7 +155,7 @@ func runScanCycle(ctx context.Context, cfg scanCycleConfig) (scanCycleResult, er
 		// Approval decisions take priority — they silence forever, not just
 		// within the TTL window. We filter them out first so subsequent steps
 		// only see still-pending events.
-		afterApproval, approvalSilenced := filterByApproval(cfg.Store, allEvents, logger)
+		afterApproval, approvalSilenced := filterByApproval(cfg.Store, allEvents, res.Applies, logger)
 		res.ApprovalSilenced = approvalSilenced
 
 		afterDedup, dedupSilenced := filterByDedup(cfg.Store, afterApproval, res.FinishedAt, cfg.DedupTTL, logger)

@@ -170,6 +170,7 @@ func TestScanApply_MidScanVerifySourceError_FailsClosedPerImage(t *testing.T) {
 	// see cmd/bulwark/cycle.go's cfg.Gate). scan --apply's ONLY trust
 	// enforcement is the verify-before-pull gate wired onto the Updater by
 	// attachVerifyGate, which is exactly what upd.Verify exercises here.
+	pinResults(t, st, results)
 	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, metrics, nil)
 
 	// --- the faulty image: fail closed, no pull, no mutation ---

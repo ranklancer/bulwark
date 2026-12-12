@@ -4,6 +4,8 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
+	"time"
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/configstore"
@@ -39,16 +41,12 @@ type snapshotOverrideLookup func(name string) configstore.ContainerOverride
 // applyEligibleUpdates walks scan results and runs the updater for those
 // that qualify for auto-apply.
 //
-// Eligibility rules (conservative — opt-in, never aggressive):
-//   - The result must have a pending update.
-//   - SAFE updates auto-apply automatically.
-//   - REVIEW updates auto-apply when the user has recorded an explicit
-//     "approve" decision.
-//   - BREAKING updates *never* auto-apply, even when approved. The whole
-//     point of the BREAKING tier is "manual intervention required".
+// Eligibility (maintainer decision C: scan every update, pin only after a
+// human review, and an unpinned update never auto-applies unless its
+// signature is verified). See applyEligibility for the full rule.
 //
 // Returns a map keyed by container name. Containers without an outcome key
-// were not considered eligible.
+// were not considered eligible; their notification stays "needs review".
 func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *updater.Updater, st *store.Store, bus *api.EventBus, logger *slog.Logger, gate *verify.Gate, metrics *api.Metrics, overrides snapshotOverrideLookup) map[string]applyOutcome {
 	if u == nil {
 		return nil
@@ -72,7 +70,11 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		if r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
 			continue
 		}
-		if !eligibleForApply(r, st) {
+		tier, why := applyEligibility(r, st, gate)
+		if tier == tierHold {
+			if why != "" {
+				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "reason", why)
+			}
 			continue
 		}
 		project := r.Container.ComposeProject()
@@ -107,13 +109,28 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 				continue
 			}
 		}
-		// --- deploy-time trust gate (P0): the trust engine that lets safe
-		// automation flow. A passing verdict lets this already-eligible update
-		// apply with confidence; only a failing block-mode verdict holds it.
-		// A nil or disabled gate is a no-op (zero behavior change).
+		// --- deploy-time trust gate (P0). A pinned (human-approved) digest
+		// is evaluated with the signature axis downgraded from block to warn:
+		// the human review stands in for the publisher's signature, while the
+		// vulnerability and provenance axes still enforce. An unpinned SAFE
+		// update applies only when the gate VERIFIED a trusted signature; an
+		// unverified one stays REVIEW (a break-glass label does not stand in
+		// for a pin). A nil or disabled gate means verify was explicitly
+		// turned off; only pinned updates reach this point then.
+		applyUpdater := u
 		if gate != nil && gate.Policy.Enabled {
-			verdict := gate.Evaluate(ctx, verify.Input{PinnedRef: pinnedRef(r), Labels: r.Container.Labels})
+			evalGate := gate
+			if tier == tierPinned {
+				evalGate = pinnedGate(gate)
+				applyUpdater = withPinnedVerifier(u)
+			}
+			verdict := evalGate.Evaluate(ctx, verify.Input{PinnedRef: pinnedRef(r), Labels: r.Container.Labels})
 			metrics.IncVerdict(string(verdict.Decision))
+			if tier == tierSigned && !(verdict.Signature.Evaluated && verdict.Signature.Verified && verdict.Signature.Err == nil) {
+				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(),
+					"reason", "not pinned and no trusted signature verified: "+verdict.Summary())
+				continue
+			}
 			switch verdict.Decision {
 			case verify.DecisionBlock:
 				detail := verdict.Summary()
@@ -181,7 +198,7 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		// pinnedRef(r) but was asked to pull an unpinned tag. pinnedRef falls back
 		// to the unpinned ref when RegistryDigest is empty, so this stays
 		// fail-closed -- it never fabricates a digest pin that isn't there.
-		res := u.ApplyWithOptions(ctx, r.Container.ID, pinnedRef(r), opts)
+		res := applyUpdater.ApplyWithOptions(ctx, r.Container.ID, pinnedRef(r), opts)
 		oc := applyOutcome{
 			NewImage:   res.NewImage,
 			OldImage:   res.OldImage,
@@ -218,6 +235,21 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			logger.Error("apply: failed", "container", r.Container.Name, "err", res.Err)
 		}
 		st.Audit(ev)
+		// Remember a failed or rolled-back digest so the next cycle does not
+		// stop, snapshot, recreate and restore the service again. It stays
+		// held until a human approves it again. A verify-before-pull block is
+		// not a failure of the update itself (nothing was touched) and is
+		// re-evaluated every cycle.
+		if !oc.Success && !res.VerifyBlocked {
+			if err := st.RecordFailedApply(store.FailedApplyRecord{
+				FailedApplyKey: store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest},
+				Image:          r.Container.Image,
+				RolledBack:     res.RolledBack,
+				Detail:         ev.Detail,
+			}); err != nil {
+				logger.Error("apply: could not record the failed update; it may be retried next cycle", "container", r.Container.Name, "err", err)
+			}
+		}
 		bus.Publish(api.Event{
 			Type:      liveType,
 			Container: r.Container.Name,
@@ -243,7 +275,7 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 // applied" without making any system mutation. Audit log records each
 // dry-run as `apply.success` with a `dry-run` Detail tag so operators
 // can grep for what would have happened.
-func applyEligibleDryRun(results []scanner.Result, st *store.Store, logger *slog.Logger) map[string]applyOutcome {
+func applyEligibleDryRun(results []scanner.Result, st *store.Store, gate *verify.Gate, logger *slog.Logger) map[string]applyOutcome {
 	// Sort dry-run output the same way real apply would, so operators
 	// inspecting the log see the order updates would actually be
 	// attempted. Dry-run can't fail, so there's no stack-skip path here.
@@ -253,8 +285,18 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, logger *slog
 		if r.Skipped || r.Err != nil || !r.HasUpdate() || r.Assessment == nil {
 			continue
 		}
-		if !eligibleForApply(r, st) {
+		tier, why := applyEligibility(r, st, gate)
+		if tier == tierHold {
+			if why != "" {
+				logger.Info("apply (dry-run): held for review", "container", r.Container.Name, "reason", why)
+			}
 			continue
+		}
+		detail := "dry-run"
+		if tier == tierSigned {
+			// Dry-run does not run the trust gate: this one applies for real
+			// only if its signature verifies against a trusted identity.
+			detail = "dry-run (needs a verified trusted signature)"
 		}
 		oc := applyOutcome{
 			Success:  true,
@@ -272,43 +314,152 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, logger *slog
 			Image:     r.Container.Image,
 			Level:     r.Assessment.Level,
 			Digest:    r.RegistryDigest,
-			Detail:    "dry-run",
+			Detail:    detail,
 		})
 	}
 	return out
 }
 
-// eligibleForApply implements the SAFE-or-approved-REVIEW rule. A nil store
-// disables the approval lookup, which means only SAFE updates qualify.
-func eligibleForApply(r scanner.Result, st *store.Store) bool {
+// applyTier says why a scan result may auto-apply.
+type applyTier int
+
+const (
+	// tierHold: not eligible. The update stays REVIEW (or BREAKING) and
+	// waits for a human.
+	tierHold applyTier = iota
+	// tierPinned: a human approved (pinned) this exact digest, after any
+	// earlier failure of it. The pin stands in for the signature axis.
+	tierPinned
+	// tierSigned: a SAFE, unpinned update that may apply only if the trust
+	// gate verifies a trusted signature in block mode.
+	tierSigned
+)
+
+// applyEligibility implements maintainer decision C (scan every update, pin
+// only after a human review, unpinned never auto-applies) and the failed-apply
+// memory (a digest that failed or rolled back is held until a human approves
+// it again). The rules, in order:
+//
+//   - Unusable bulwark.* labels, no registry digest, BREAKING (or unknown)
+//     level, or no store (nothing could be pinned or remembered): hold.
+//   - Failure or approval state that cannot be read: hold (fail closed).
+//   - The digest failed before: hold, unless approved again after the failure.
+//   - Approved (SAFE or REVIEW): pinned.
+//   - SAFE, unapproved, and the gate can verify signatures in block mode
+//     against a trusted identity or key: signed (still subject to the gate).
+//   - Everything else: hold. That includes every unpinned update when verify
+//     is off or trusts no publisher.
+//
+// The returned string explains a hold that an operator would not expect
+// (empty for BREAKING and for ordinary REVIEW updates awaiting approval).
+func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (applyTier, string) {
 	if len(r.LabelProblems) > 0 {
-		return false // unusable bulwark.* labels: held, never auto-applied
+		return tierHold, "unusable bulwark.* labels" // held, never auto-applied
 	}
-	switch r.Assessment.Level {
-	case types.RiskSafe:
-		return true
-	case types.RiskReview:
-		if st == nil {
-			return false
+	level := r.Assessment.Level
+	if level != types.RiskSafe && level != types.RiskReview {
+		return tierHold, "" // BREAKING (and anything unknown) never auto-applies
+	}
+	if r.RegistryDigest == "" {
+		return tierHold, "no registry digest: the update cannot be pinned or verified"
+	}
+	if st == nil {
+		return tierHold, "no data store: approvals (pins) and failed updates cannot be recorded"
+	}
+	failed, err := st.LookupFailedApply(store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest})
+	if err != nil {
+		return tierHold, "failed-update memory unreadable: " + err.Error()
+	}
+	dec, err := latestDecision(r, st)
+	if err != nil {
+		return tierHold, "approval state unreadable: " + err.Error()
+	}
+	approved := dec != nil && dec.Decision == store.DecisionApproved
+	if failed != nil {
+		if approved && dec.DecidedAt.After(failed.FailedAt) {
+			return tierPinned, ""
 		}
-		// Primary key uses Container.ID (stable across Compose recreates).
-		// Legacy fallback honours pre-Phase-10 records keyed on
-		// Container.Name so an existing approval doesn't silently become
-		// "no decision recorded" the moment a user upgrades Bulwark.
-		primary := store.ApprovalKey{ContainerID: r.Container.ID, RegistryDigest: r.RegistryDigest}
-		legacy := store.ApprovalKey{ContainerID: r.Container.Name, RegistryDigest: r.RegistryDigest}
-		if r.Container.ID == "" {
-			primary = legacy
+		what := "failed"
+		if failed.RolledBack {
+			what = "rolled back"
 		}
-		dec, err := st.LookupDecisionOrLegacy(primary, legacy)
-		if err != nil || dec == nil {
-			return false
+		return tierHold, fmt.Sprintf("this digest %s at %s; approve it again to retry", what, failed.FailedAt.UTC().Format(time.RFC3339))
+	}
+	if approved {
+		return tierPinned, ""
+	}
+	if level == types.RiskSafe {
+		if signatureGateActive(gate) {
+			return tierSigned, ""
 		}
-		return dec.Decision == store.DecisionApproved
+		return tierHold, "SAFE but not pinned, and no trusted signature can be verified (verify off, or no signature identity or key in block mode); approve it to apply"
+	}
+	return tierHold, "" // REVIEW awaiting approval: the ordinary queue
+}
+
+// latestDecision returns the most recent approval decision for r's container
+// and digest. Records are keyed by container name today (queue approve, the
+// API); the container-ID key is checked too, and the newer decision wins so a
+// re-approval is never shadowed by an older record under the other key.
+func latestDecision(r scanner.Result, st *store.Store) (*store.ApprovalRecord, error) {
+	byName, err := st.LookupDecision(store.ApprovalKey{ContainerID: r.Container.Name, RegistryDigest: r.RegistryDigest})
+	if err != nil {
+		return nil, err
+	}
+	if r.Container.ID == "" || r.Container.ID == r.Container.Name {
+		return byName, nil
+	}
+	byID, err := st.LookupDecision(store.ApprovalKey{ContainerID: r.Container.ID, RegistryDigest: r.RegistryDigest})
+	if err != nil {
+		return nil, err
+	}
+	switch {
+	case byID == nil:
+		return byName, nil
+	case byName == nil:
+		return byID, nil
+	case byID.DecidedAt.After(byName.DecidedAt):
+		return byID, nil
 	default:
-		// BREAKING (and anything unknown) never auto-applies.
+		return byName, nil
+	}
+}
+
+// signatureGateActive reports whether the gate can VERIFY a trusted signature
+// and enforces it: enabled, signature axis in block mode, a verifier wired,
+// and at least one trusted identity or key.
+func signatureGateActive(gate *verify.Gate) bool {
+	if gate == nil || !gate.Policy.Enabled || gate.Signature == nil {
 		return false
 	}
+	sp := gate.Policy.Signature
+	return sp.Mode == verify.ModeBlock && (len(sp.Identities) > 0 || strings.TrimSpace(sp.Key) != "")
+}
+
+// pinnedGate returns a copy of g for a human-pinned digest: a block-mode
+// signature axis is downgraded to warn (the pin stands in for the publisher's
+// signature, and the miss is still reported as would-block). Every other axis
+// is unchanged and still enforces.
+func pinnedGate(g *verify.Gate) *verify.Gate {
+	pg := *g
+	if pg.Policy.Signature.Mode == verify.ModeBlock {
+		pg.Policy.Signature.Mode = verify.ModeWarn
+	}
+	return &pg
+}
+
+// withPinnedVerifier returns u, or a shallow copy of u whose verify-before-pull
+// gate uses the pinned policy, so the updater's own check agrees with the
+// deploy-time gate for a pinned digest. A verifier that is not a *verify.Gate
+// is kept as is (fail closed: it may still block).
+func withPinnedVerifier(u *updater.Updater) *updater.Updater {
+	g, ok := u.Verify.(*verify.Gate)
+	if !ok || g == nil {
+		return u
+	}
+	uc := *u
+	uc.Verify = pinnedGate(g)
+	return &uc
 }
 
 // adjustEventActions overrides the Action field on events for which an

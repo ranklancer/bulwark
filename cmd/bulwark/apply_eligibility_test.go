@@ -1,0 +1,308 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"log/slog"
+	"os"
+	"strings"
+	"sync/atomic"
+	"testing"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/api"
+	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/notifier"
+	"github.com/ranklancer/bulwark/internal/registry"
+	"github.com/ranklancer/bulwark/internal/scanner"
+	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/internal/verify"
+	"github.com/ranklancer/bulwark/pkg/types"
+)
+
+// U10e (decision C, H9, H1): scan every update, auto-apply only what a human
+// pinned or what carries a verified trusted signature, and never retry a
+// digest that failed until a human approves it again.
+
+var u10eDigest = "sha256:" + strings.Repeat("e", 64)
+
+func u10eResult(level types.RiskLevel) scanner.Result {
+	return scanner.Result{
+		Container: docker.Container{
+			ID: "old-id", Name: "sonarr",
+			Image:  "lscr.io/linuxserver/sonarr:4.0.10-ls45",
+			Labels: map[string]string{},
+		},
+		Reference:      registry.Reference{Registry: "lscr.io", Repository: "linuxserver/sonarr", Tag: "4.0.10-ls45"},
+		LocalDigest:    "sha256:" + strings.Repeat("0", 64),
+		RegistryDigest: u10eDigest,
+		Assessment:     &types.RiskAssessment{Level: level},
+	}
+}
+
+func u10eStub(health docker.HealthStatus) *stubUpdaterDocker {
+	return &stubUpdaterDocker{
+		startupHealth: health,
+		containers: map[string]*docker.ContainerInspect{
+			"old-id": sampleUpdaterInspect("old-id", "sonarr", "lscr.io/linuxserver/sonarr:4.0.10-ls45"),
+		},
+	}
+}
+
+func u10eUpdater(d updater.DockerClient) *updater.Updater {
+	return &updater.Updater{
+		Docker:         d,
+		HealthTimeout:  50 * time.Millisecond,
+		HealthInterval: time.Millisecond,
+		StartupGrace:   time.Millisecond,
+		Logger:         quietLogger(),
+	}
+}
+
+func quietLogger() *slog.Logger { return slog.New(slog.NewTextHandler(&bytes.Buffer{}, nil)) }
+
+func approveAt(t *testing.T, st *store.Store, name, digest string, at time.Time) {
+	t.Helper()
+	if err := st.RecordDecision(store.ApprovalRecord{
+		ApprovalKey: store.ApprovalKey{ContainerID: name, RegistryDigest: digest},
+		Decision:    store.DecisionApproved,
+		DecidedAt:   at,
+	}); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func signingGate(verified bool) *verify.Gate {
+	return &verify.Gate{
+		Policy: verify.Policy{Enabled: true, Signature: verify.SignaturePolicy{
+			Mode: verify.ModeBlock, Identities: []verify.Identity{{SANRegexp: "^https://example\\.com/.+$"}},
+		}},
+		Signature: &verify.FakeSignatureVerifier{Result: verify.SignatureResult{Evaluated: true, Verified: verified}},
+	}
+}
+
+// Acceptance: an unsigned, unpinned SAFE update with the default config is
+// REVIEW: no apply attempt, and the notification says "needs review".
+func TestU10e_DefaultConfig_UnsignedUnpinnedSafeIsReview(t *testing.T) {
+	cfg := config.Defaults()
+	if _, err := cfg.ApplyVerifyDefaults(true); err != nil {
+		t.Fatal(err)
+	}
+	gate, err := buildVerifyGate(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	st, _ := store.Open(t.TempDir())
+	results := []scanner.Result{u10eResult(types.RiskSafe)}
+	// nil Docker: any apply attempt would panic.
+	out := applyEligibleUpdates(context.Background(), results, &updater.Updater{}, st, nil, quietLogger(), gate, api.NewMetrics(), nil)
+	if len(out) != 0 {
+		t.Fatalf("unsigned unpinned SAFE must not be attempted, got %+v", out)
+	}
+	events := notifier.EventsFromScan(results, time.Now())
+	adjustEventActions(events, out)
+	if len(events) != 1 || events[0].Action != types.ActionNeedsReview {
+		t.Fatalf("want one needs-review event, got %+v", events)
+	}
+	if dry := applyEligibleDryRun(results, st, gate, quietLogger()); len(dry) != 0 {
+		t.Fatalf("dry-run must agree, got %+v", dry)
+	}
+}
+
+// Acceptance (H1): a digest that rolled back is not re-applied next cycle,
+// and is applied again after a human re-approves it.
+func TestU10e_RolledBackDigestHeldUntilReapproved(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC().Add(-time.Hour))
+	stub := u10eStub(docker.HealthUnhealthy)
+	upd := u10eUpdater(stub)
+	results := []scanner.Result{u10eResult(types.RiskSafe)}
+	ctx := context.Background()
+
+	out := applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), nil, api.NewMetrics(), nil)
+	if oc := out["sonarr"]; !oc.RolledBack {
+		t.Fatalf("cycle 1 must roll back, got %+v", oc)
+	}
+	if got := atomic.LoadInt32(&stub.pulls); got != 1 {
+		t.Fatalf("cycle 1 pulls = %d, want 1", got)
+	}
+	rec, err := st.LookupFailedApply(store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest})
+	if err != nil || rec == nil || !rec.RolledBack {
+		t.Fatalf("rollback must be remembered, got %+v %v", rec, err)
+	}
+
+	out = applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), nil, api.NewMetrics(), nil)
+	if len(out) != 0 || atomic.LoadInt32(&stub.pulls) != 1 {
+		t.Fatalf("cycle 2 must not retry the rolled-back digest: out=%+v pulls=%d", out, stub.pulls)
+	}
+
+	approveAt(t, st, "sonarr", u10eDigest, rec.FailedAt.Add(time.Second))
+	stub.startupHealth = docker.HealthHealthy
+	stub.containers["old-id"] = sampleUpdaterInspect("old-id", "sonarr", "lscr.io/linuxserver/sonarr:4.0.10-ls45")
+	out = applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), nil, api.NewMetrics(), nil)
+	if _, ok := out["sonarr"]; !ok || atomic.LoadInt32(&stub.pulls) != 2 {
+		t.Fatalf("after re-approval the digest must be applied again: out=%+v pulls=%d", out, stub.pulls)
+	}
+}
+
+// A failure before the container is touched (pull) is remembered too, and an
+// approval that predates the failure does not count as a re-approval.
+func TestU10e_FailedPullHeldDespiteOlderApproval(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC().Add(-time.Hour))
+	stub := u10eStub(docker.HealthHealthy)
+	stub.failPull = true
+	upd := u10eUpdater(stub)
+	results := []scanner.Result{u10eResult(types.RiskReview)}
+	applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), nil, api.NewMetrics(), nil)
+	tier, why := applyEligibility(results[0], st, nil)
+	if tier != tierHold || !strings.Contains(why, "approve it again") {
+		t.Fatalf("want a hold asking for re-approval, got %v %q", tier, why)
+	}
+}
+
+// A pinned digest applies even though the publisher does not sign, with the
+// signature axis in block mode: the pin stands in for the signature at the
+// deploy-time gate AND at the updater's verify-before-pull.
+func TestU10e_PinnedUnsignedAppliesUnderSignatureBlock(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC().Add(-time.Minute))
+	gate := signingGate(false)
+	stub := u10eStub(docker.HealthHealthy)
+	upd := u10eUpdater(stub)
+	upd.Verify = gate
+	out := applyEligibleUpdates(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, upd, st, nil, quietLogger(), gate, api.NewMetrics(), nil)
+	if oc := out["sonarr"]; !oc.Success {
+		t.Fatalf("pinned digest must apply, got %+v", oc)
+	}
+	if gate.Policy.Signature.Mode != verify.ModeBlock || upd.Verify != gate {
+		t.Fatal("the shared gate and updater must not be mutated")
+	}
+	events, _ := st.ReadAudit(20)
+	seen := false
+	for _, e := range events {
+		if e.Action == store.ActionApplyWouldBlock && strings.Contains(e.Detail, "signature_untrusted") {
+			seen = true
+		}
+	}
+	if !seen {
+		t.Fatalf("the missing signature must still be reported as would-block, got %+v", events)
+	}
+}
+
+// An unpinned SAFE update applies only when the gate verifies a trusted
+// signature; unverified it stays REVIEW (not "blocked"); REVIEW never rides
+// on a signature alone.
+func TestU10e_SignedPath(t *testing.T) {
+	ctx := context.Background()
+	t.Run("verified SAFE applies", func(t *testing.T) {
+		st, _ := store.Open(t.TempDir())
+		stub := u10eStub(docker.HealthHealthy)
+		out := applyEligibleUpdates(ctx, []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(stub), st, nil, quietLogger(), signingGate(true), api.NewMetrics(), nil)
+		if !out["sonarr"].Success {
+			t.Fatalf("verified SAFE must apply, got %+v", out)
+		}
+	})
+	t.Run("unverified SAFE is review", func(t *testing.T) {
+		st, _ := store.Open(t.TempDir())
+		stub := u10eStub(docker.HealthHealthy)
+		out := applyEligibleUpdates(ctx, []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(stub), st, nil, quietLogger(), signingGate(false), api.NewMetrics(), nil)
+		if len(out) != 0 || stub.pulls != 0 {
+			t.Fatalf("unverified unpinned SAFE must stay review, got %+v", out)
+		}
+	})
+	t.Run("break-glass does not stand in for a pin", func(t *testing.T) {
+		st, _ := store.Open(t.TempDir())
+		stub := u10eStub(docker.HealthHealthy)
+		r := u10eResult(types.RiskSafe)
+		r.Container.Labels = map[string]string{"bulwark.verify.break-glass": "emergency", "bulwark.verify.break-glass-expires": "2099-01-01T00:00:00Z"}
+		out := applyEligibleUpdates(ctx, []scanner.Result{r}, u10eUpdater(stub), st, nil, quietLogger(), signingGate(false), api.NewMetrics(), nil)
+		if len(out) != 0 || stub.pulls != 0 {
+			t.Fatalf("break-glass must not auto-apply an unpinned update, got %+v", out)
+		}
+	})
+	t.Run("signed REVIEW still needs approval", func(t *testing.T) {
+		st, _ := store.Open(t.TempDir())
+		if tier, _ := applyEligibility(u10eResult(types.RiskReview), st, signingGate(true)); tier != tierHold {
+			t.Fatalf("REVIEW must wait for approval, got %v", tier)
+		}
+	})
+	t.Run("dry-run marks the signature requirement", func(t *testing.T) {
+		st, _ := store.Open(t.TempDir())
+		out := applyEligibleDryRun([]scanner.Result{u10eResult(types.RiskSafe)}, st, signingGate(true), quietLogger())
+		if !out["sonarr"].Success {
+			t.Fatalf("dry-run should list it, got %+v", out)
+		}
+		events, _ := st.ReadAudit(5)
+		if len(events) == 0 || !strings.Contains(events[len(events)-1].Detail, "verified trusted signature") {
+			t.Fatalf("dry-run detail must say it needs a verified signature, got %+v", events)
+		}
+	})
+}
+
+// Fail closed on state the eligibility check cannot read or record.
+func TestU10e_FailClosedHolds(t *testing.T) {
+	r := u10eResult(types.RiskSafe)
+	if tier, why := applyEligibility(r, nil, signingGate(true)); tier != tierHold || !strings.Contains(why, "no data store") {
+		t.Fatalf("nil store must hold, got %v %q", tier, why)
+	}
+	st, _ := store.Open(t.TempDir())
+	noDigest := r
+	noDigest.RegistryDigest = ""
+	if tier, _ := applyEligibility(noDigest, st, signingGate(true)); tier != tierHold {
+		t.Fatal("no registry digest must hold")
+	}
+	breaking := u10eResult(types.RiskBreaking)
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
+	if tier, _ := applyEligibility(breaking, st, signingGate(true)); tier != tierHold {
+		t.Fatal("BREAKING never auto-applies, even approved")
+	}
+	if err := os.WriteFile(st.DataDir+"/failed-applies.json", []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tier, why := applyEligibility(r, st, signingGate(true)); tier != tierHold || !strings.Contains(why, "unreadable") {
+		t.Fatalf("corrupt failure memory must hold, got %v %q", tier, why)
+	}
+	st2, _ := store.Open(t.TempDir())
+	if err := os.WriteFile(st2.DataDir+"/approvals.json", []byte("{"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if tier, why := applyEligibility(r, st2, signingGate(true)); tier != tierHold || !strings.Contains(why, "approval state") {
+		t.Fatalf("corrupt approvals must hold, got %v %q", tier, why)
+	}
+}
+
+// The newest decision wins across the name and container-ID keys, so a
+// re-approval is never shadowed by an older record under the other key.
+func TestU10e_LatestDecisionAcrossKeys(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	r := u10eResult(types.RiskReview)
+	old := time.Now().UTC().Add(-time.Hour)
+	if err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: "old-id", RegistryDigest: u10eDigest}, Decision: store.DecisionRejected, DecidedAt: old}); err != nil {
+		t.Fatal(err)
+	}
+	if tier, _ := applyEligibility(r, st, nil); tier != tierHold {
+		t.Fatal("rejected by ID key must hold")
+	}
+	approveAt(t, st, "sonarr", u10eDigest, old.Add(time.Minute))
+	if tier, _ := applyEligibility(r, st, nil); tier != tierPinned {
+		t.Fatal("the newer name-keyed approval must win")
+	}
+}
+
+// An approval silences "needs review", never the outcome of an apply.
+func TestU10e_ApprovalDoesNotSilenceApplyOutcome(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
+	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionRolledBack}}
+	kept, silenced := filterByApproval(st, ev, map[string]applyOutcome{"sonarr": {RolledBack: true}}, quietLogger())
+	if len(kept) != 1 || silenced != 0 {
+		t.Fatalf("rollback of an approved digest must notify, kept=%v silenced=%d", kept, silenced)
+	}
+	kept, silenced = filterByApproval(st, ev, nil, quietLogger())
+	if len(kept) != 0 || silenced != 1 {
+		t.Fatalf("with no apply attempt an approval still silences, kept=%v silenced=%d", kept, silenced)
+	}
+}

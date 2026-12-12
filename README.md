@@ -129,9 +129,19 @@ BREAKING is annoying, a false SAFE is dangerous.
 
 Classification answers "is this *kind* of update safe to automate?" The
 verify-gate answers a second, independent question just before apply: **"is
-*this specific image* trusted enough to let automation proceed?"** It is
-**opt-in** (`verify.enabled: false` by default — zero behavior change) and
-evaluated at the reconcile chokepoint, so nothing applies without passing it.
+*this specific image* trusted enough to let automation proceed?"** With
+`--apply` it is **on by default** (set `verify.enabled: false` to opt out; the
+daemon then logs a loud warning) and evaluated at the reconcile chokepoint, so
+nothing applies without passing it.
+
+**What auto-applies with `--apply`.** An update auto-applies only when the
+gate passes it **and** either a human approved (pinned) that exact digest with
+`bulwark queue approve`, or it is SAFE and its signature verified against a
+trusted identity or key in `block` mode. Everything else stays REVIEW. A pin
+stands in for the publisher's signature, so images whose publishers don't sign
+still update after review; the vulnerability and provenance axes still apply.
+A digest that failed or rolled back is remembered and is not retried until a
+human approves it again. BREAKING never auto-applies.
 
 Trust is evaluated on two axes, and both are **fail-closed** — an axis that
 cannot be evaluated blocks rather than passes:
@@ -315,9 +325,9 @@ volume mount; rootless Docker and Podman remap container uids and may need no
 bulwark scan
 bulwark scan --json | jq '.results[] | select(.update_available)'
 
-# Run the daemon and auto-apply qualifying updates: SAFE always, REVIEW
-# updates approved via `bulwark queue approve`. BREAKING never auto-applies.
-# When the verify-gate is enabled, an image must also clear it before apply.
+# Run the daemon and auto-apply qualifying updates: digests approved via
+# `bulwark queue approve`, plus SAFE updates with a verified trusted signature.
+# Every candidate must clear the verify-gate. BREAKING never auto-applies.
 bulwark run --config ./bulwark.yaml --data-dir ./data --apply --cron "0 3 * * *"
 
 # Preview what --apply would do without touching containers.
@@ -412,9 +422,9 @@ and migration notes: **[`docs/secrets.md`](docs/secrets.md)**.
 
 ```yaml
 verify:
-  enabled: false                 # opt-in; false == zero behavior change
+  # enabled: unset = on with --apply. false = no trust check (loud startup warning).
   signature:
-    mode: block                  # off | warn | block  (default: block when enabled)
+    mode: block                  # off | warn | block  (default: block; no identity/key = trust no publisher)
     verifier: cosign             # cosign (default); sigstore-go is experimental & rejected at startup
     identities:                  # keyless (Fulcio/OIDC) allowed signers — any single match trusts
       - san: "^https://github.com/your-org/.+$"        # regexp matched against the cert SAN
