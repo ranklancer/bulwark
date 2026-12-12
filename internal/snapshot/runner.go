@@ -20,7 +20,9 @@ type Runner interface {
 type ExecRunner struct{}
 
 // Run invokes name with args and returns combined stdout. On non-zero exit,
-// the error message includes both the underlying error and stderr.
+// the error message includes the command line and stderr, both with
+// credentials redacted (see redactArgs). The stdout returned alongside an
+// error is NOT scrubbed: callers must not log or surface it.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
 	// #nosec G204 -- every production caller passes a constant program name
 	// (zfs, btrfs, mkdir, mv, ls, restic; see the backends in this package),
@@ -29,14 +31,25 @@ func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte,
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.Output()
 	if err != nil {
+		// The command line can carry credentials (a restic repository URL
+		// with user:password, a --password value) and these errors are
+		// logged, so redact them, and scrub the same secrets from stderr
+		// in case the child process echoed them back.
+		shownArgs, secrets := redactArgs(args)
+		// A secret can also appear inside another argument (an inline
+		// script, a second URL); scrub the joined line with all of them.
+		shown := scrub(strings.Join(shownArgs, " "), secrets)
 		var stderr string
 		if ee, ok := err.(*exec.ExitError); ok {
-			stderr = strings.TrimSpace(string(ee.Stderr))
+			stderr = scrub(strings.TrimSpace(string(ee.Stderr)), secrets)
+			// The wrapped ExitError would still hold the raw stderr for
+			// anyone who unwraps it; drop that copy.
+			ee.Stderr = nil
 		}
 		if stderr != "" {
-			return out, fmt.Errorf("%s %s: %w — %s", name, strings.Join(args, " "), err, stderr)
+			return out, fmt.Errorf("%s %s: %w — %s", name, shown, err, stderr)
 		}
-		return out, fmt.Errorf("%s %s: %w", name, strings.Join(args, " "), err)
+		return out, fmt.Errorf("%s %s: %w", name, shown, err)
 	}
 	return out, nil
 }
