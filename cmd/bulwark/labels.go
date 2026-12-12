@@ -92,7 +92,7 @@ func labelsStore(dataDir string) (*configstore.Store, error) {
 		return nil, errors.New("labels: --data-dir (or BULWARK_DATA_DIR) is required: the record lives in bulwark's config store")
 	}
 	keyPath := filepath.Join(dataDir, configstore.KeyFileName)
-	fi, err := os.Stat(keyPath)
+	fi, err := os.Stat(keyPath) // #nosec G703 -- the operator names their own data dir; we only stat bulwark's key file in it
 	if err != nil {
 		return nil, fmt.Errorf("labels: no config store in %s (%v); point --data-dir at the daemon's data directory, or start the daemon once first", dataDir, err)
 	}
