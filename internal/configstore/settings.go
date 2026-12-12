@@ -202,6 +202,13 @@ func (s *Store) SetSettings(o SettingsOverride) error {
 // Returns the post-merge SettingsOverride so the handler can include
 // it in the response.
 func (s *Store) PatchSection(section string, raw []byte, decode func([]byte, any) error) (SettingsOverride, error) {
+	return s.PatchSectionValidated(section, raw, decode, nil)
+}
+
+// PatchSectionValidated is PatchSection plus a validator run on the merged
+// settings before anything is persisted; a validator error leaves the store
+// untouched. validate may be nil.
+func (s *Store) PatchSectionValidated(section string, raw []byte, decode func([]byte, any) error, validate func(SettingsOverride) error) (SettingsOverride, error) {
 	if s == nil {
 		return SettingsOverride{}, errors.New("configstore: nil store")
 	}
@@ -293,7 +300,13 @@ func (s *Store) PatchSection(section string, raw []byte, decode func([]byte, any
 			return fmt.Errorf("unknown section %q (known: %s)", section, strings.Join(sectionNames(), ", "))
 		}
 		d.Settings.UpdatedAt = time.Now().UTC()
-		return d.Settings.Validate()
+		if err := d.Settings.Validate(); err != nil {
+			return err
+		}
+		if validate != nil {
+			return validate(d.Settings)
+		}
+		return nil
 	})
 	if err != nil {
 		return SettingsOverride{}, err

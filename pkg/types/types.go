@@ -436,3 +436,11 @@ type UpdateEvent struct {
 	Error       error
 	Timestamp   time.Time
 }
+
+// Bounds for the post-update health wait (health.timeout, --health-timeout,
+// bulwark.health.timeout). The scan loop is sequential, so one container's
+// wait must not be able to stall it for hours. Shared by config and docker.
+const (
+	MinHealthTimeout = time.Second
+	MaxHealthTimeout = time.Hour
+)
