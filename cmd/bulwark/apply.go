@@ -194,7 +194,8 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 		}
 		if rec.dryRun {
 			out[r.Container.Name] = applyOutcome{Success: true, NewImage: r.Reference.String(), OldImage: r.Container.Image}
-			logger.Info("apply (dry-run): would apply", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", c.opts.SnapshotTarget)
+			logger.Info("apply (dry-run): would apply", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", c.opts.SnapshotTarget,
+				"pre_update_hook", c.opts.PreUpdateHook, "post_update_hook", c.opts.PostUpdateHook, "rollback_hook", c.opts.RollbackHook)
 			rec.st.Audit(store.AuditEvent{Action: store.ActionApplied, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: "dry-run"})
 			continue
 		}
@@ -296,17 +297,12 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 		opts.SnapshotLabel = r.Container.Name
 		opts.SnapshotInferred = plan.Dataset == ""
 	}
-	// Pre/post/rollback hook paths from the container's labels. These
-	// are operator-set only: the scanner drops bulwark.* labels baked
-	// into the image (docker.OperatorLabels), and the hook runner refuses
-	// any path outside hooks_root. Empty paths disable the hook.
-	opts.PreUpdateHook = r.Container.Labels["bulwark.hook.pre-update"]
-	opts.PostUpdateHook = r.Container.Labels["bulwark.hook.post-update"]
-	opts.RollbackHook = r.Container.Labels["bulwark.hook.rollback"]
+	opts.PreUpdateHook, opts.PostUpdateHook, opts.RollbackHook = resolveHooks(r)
 	// Per-container health wait (bulwark.health.timeout); 0 = daemon default.
 	opts.HealthTimeout = docker.ParseLabels(r.Container.Labels).HealthTimeout
 	// Forward labels so verify-before-pull honors a break-glass override
-	// (operator-set labels only; see the hook comment above).
+	// (operator-set labels only: the scanner drops image-baked bulwark.*
+	// labels, see docker.OperatorLabels).
 	opts.Labels = r.Container.Labels
 	// Never carry an image-baked bulwark.* label onto the next image.
 	opts.DropLabels = r.ImageBakedLabels
@@ -448,6 +444,27 @@ func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcom
 			events[i].Rationale = withFailureReason(didNotCompleteLine(oc.Err), e.Rationale)
 		}
 	}
+}
+
+// resolveHooks returns the pre-update, post-update and rollback hook paths
+// for one scan result: the container's own bulwark.hook.* label, else the
+// merged overrides.containers entry, else none. A label and an override that
+// set the same hook to different paths never reach here: the scanner holds
+// that container (hookSourceConflicts), so neither silently wins.
+//
+// Both sources are operator-only: the scanner drops bulwark.* labels baked
+// into the image (docker.OperatorLabels), the config file is the operator's,
+// and the hook runner refuses any path outside hooks_root at run time.
+func resolveHooks(r scanner.Result) (pre, post, rollback string) {
+	pick := func(label, fromConfig string) string {
+		if v := r.Container.Labels[label]; v != "" {
+			return v
+		}
+		return fromConfig
+	}
+	return pick("bulwark.hook.pre-update", r.Override.PreUpdateHook),
+		pick("bulwark.hook.post-update", r.Override.PostUpdateHook),
+		pick("bulwark.hook.rollback", r.Override.RollbackHook)
 }
 
 func didNotCompleteLine(err error) string {
