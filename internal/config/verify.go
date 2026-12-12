@@ -208,6 +208,27 @@ func (c *Config) validateVerify() error {
 	return nil
 }
 
+// cveReportDirConfigured reports whether a CVE report source can be built
+// (mirrors buildCVESource: security on and a report_dir for the chosen type).
+func (c *Config) cveReportDirConfigured() bool {
+	if !c.Security.Enabled {
+		return false
+	}
+	s := c.Security.CVESource
+	var dir string
+	switch strings.ToLower(strings.TrimSpace(s.Type)) {
+	case "", "trivy":
+		dir = s.Trivy.ReportDir
+	case "grype":
+		dir = s.Grype.ReportDir
+	case "docker-scout":
+		dir = s.DockerScout.ReportDir
+	case "registry":
+		dir = s.Registry.ReportDir
+	}
+	return strings.TrimSpace(dir) != ""
+}
+
 // signatureAnchored reports whether the signature axis has anything to verify
 // against: at least one trusted identity or a public key.
 func (c *Config) signatureAnchored() bool {
@@ -349,6 +370,8 @@ func (c *Config) VerifyWarnings() []string {
 	}
 	if vm, _ := c.vulnAxis(); vm != verify.ModeBlock {
 		w = append(w, "verify.vuln: no blocking vulnerability scan configured, so NOTHING will auto-apply (approved or not) and --apply only notifies; set verify.vuln.block_threshold and security.cve_source to scan every update")
+	} else if !c.cveReportDirConfigured() {
+		w = append(w, "verify.vuln: block_threshold is set but no CVE source is configured (security.enabled: true and security.cve_source.<type>.report_dir), so every update is blocked as unscanned")
 	}
 	if c.provenanceMode() == verify.ModeBlock && strings.TrimSpace(c.Verify.Provenance.BuilderID) == "" {
 		w = append(w, "verify.provenance: mode=block with an empty builder_id cannot pass and was degraded to warn; populate builder_id to enforce (an internal note)")

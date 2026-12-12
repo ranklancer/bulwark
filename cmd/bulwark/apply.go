@@ -242,7 +242,9 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		// held until a human approves it again. A verify-before-pull block is
 		// not a failure of the update itself (nothing was touched) and is
 		// re-evaluated every cycle.
-		if !oc.Success && !res.VerifyBlocked {
+		// A context cancelled before anything was rolled back (daemon
+		// shutdown) is not a verdict on the image either.
+		if !oc.Success && !res.VerifyBlocked && (res.RolledBack || ctx.Err() == nil) {
 			if err := st.RecordFailedApply(store.FailedApplyRecord{
 				FailedApplyKey: store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest},
 				Image:          r.Container.Image,
@@ -378,8 +380,11 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 	if err != nil {
 		return tierHold, "failed-update memory unreadable: " + err.Error()
 	}
-	if failed == nil {
-		failed = unrecordedFailures.lookup(key)
+	// The in-memory backstop holds failures that could not be written; the
+	// newer of the two wins, so an older stored failure plus a re-approval
+	// can never mask a newer unrecorded one.
+	if mem := unrecordedFailures.lookup(key); mem != nil && (failed == nil || mem.FailedAt.After(failed.FailedAt)) {
+		failed = mem
 	}
 	dec, err := latestDecision(r, st)
 	if err != nil {
@@ -430,6 +435,13 @@ func (b *failureBackstop) add(k store.FailedApplyKey, at time.Time, rolledBack b
 	b.mu.Lock()
 	defer b.mu.Unlock()
 	b.m[k] = store.FailedApplyRecord{FailedApplyKey: k, FailedAt: at, RolledBack: rolledBack}
+}
+
+// reset clears the backstop (tests).
+func (b *failureBackstop) reset() {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.m = map[store.FailedApplyKey]store.FailedApplyRecord{}
 }
 
 func (b *failureBackstop) lookup(k store.FailedApplyKey) *store.FailedApplyRecord {

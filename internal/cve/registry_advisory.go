@@ -156,5 +156,5 @@ func (a RegistryAdvisoryDirSource) Vulns(ctx context.Context, ref string) ([]Vul
 			return vulns, nil
 		}
 	}
-	return nil, nil
+	return nil, noReport(ref)
 }

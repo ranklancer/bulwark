@@ -378,7 +378,12 @@ func buildSnapshotBackend(loaded *config.Config, cs *configstore.Store, logger *
 //
 // Decisions take priority over TTL dedup: an approved or rejected
 // (container, digest) is silenced forever, not just within a window.
-func filterByApproval(st *store.Store, events []notifier.Event, applied map[string]applyOutcome, logger *slog.Logger) ([]notifier.Event, int) {
+//
+// When applyRan is true (the apply phase considered every result this cycle),
+// an approved event with no apply attempt was HELD (no scanner, failed
+// before, no digest, label problems). It keeps notifying, so an approval
+// never turns into silence.
+func filterByApproval(st *store.Store, events []notifier.Event, applied map[string]applyOutcome, applyRan bool, logger *slog.Logger) ([]notifier.Event, int) {
 	if st == nil {
 		return events, 0
 	}
@@ -403,6 +408,10 @@ func filterByApproval(st *store.Store, events []notifier.Event, applied map[stri
 			continue
 		}
 		if rec == nil {
+			kept = append(kept, e)
+			continue
+		}
+		if applyRan && rec.Decision == store.DecisionApproved {
 			kept = append(kept, e)
 			continue
 		}

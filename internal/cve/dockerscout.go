@@ -151,5 +151,5 @@ func (d DockerScoutDirSource) Vulns(ctx context.Context, ref string) ([]Vuln, er
 			return vulns, nil
 		}
 	}
-	return nil, nil
+	return nil, noReport(ref)
 }

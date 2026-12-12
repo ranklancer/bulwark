@@ -301,11 +301,11 @@ func TestU10e_ApprovalDoesNotSilenceApplyOutcome(t *testing.T) {
 	st, _ := store.Open(t.TempDir())
 	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
 	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionRolledBack}}
-	kept, silenced := filterByApproval(st, ev, map[string]applyOutcome{"sonarr": {RolledBack: true}}, quietLogger())
+	kept, silenced := filterByApproval(st, ev, map[string]applyOutcome{"sonarr": {RolledBack: true}}, false, quietLogger())
 	if len(kept) != 1 || silenced != 0 {
 		t.Fatalf("rollback of an approved digest must notify, kept=%v silenced=%d", kept, silenced)
 	}
-	kept, silenced = filterByApproval(st, ev, nil, quietLogger())
+	kept, silenced = filterByApproval(st, ev, nil, false, quietLogger())
 	if len(kept) != 0 || silenced != 1 {
 		t.Fatalf("with no apply attempt an approval still silences, kept=%v silenced=%d", kept, silenced)
 	}
@@ -330,6 +330,7 @@ func TestU10e_UnrecordedFailureBackstop(t *testing.T) {
 	approveAt(t, st, "lidarr", digest, time.Now().UTC().Add(-time.Hour))
 	r := u10eResult(types.RiskSafe)
 	r.Container.Name, r.RegistryDigest = "lidarr", digest
+	t.Cleanup(unrecordedFailures.reset)
 	unrecordedFailures.add(store.FailedApplyKey{ContainerName: "lidarr", RegistryDigest: digest}, time.Now().UTC(), true)
 	if tier, why := applyEligibility(r, st, scanGate()); tier != tierHold || !strings.Contains(why, "rolled back") {
 		t.Fatalf("an unrecorded failure must still hold in this process, got %v %q", tier, why)
@@ -348,7 +349,7 @@ func TestU10e_HeldAfterFailureKeepsNotifying(t *testing.T) {
 		t.Fatal(err)
 	}
 	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionNeedsReview}}
-	if kept, _ := filterByApproval(st, ev, nil, quietLogger()); len(kept) != 1 {
+	if kept, _ := filterByApproval(st, ev, nil, false, quietLogger()); len(kept) != 1 {
 		t.Fatal("a digest held after failure must keep notifying until re-approved")
 	}
 }
@@ -369,5 +370,51 @@ func TestU10e_NoScannerHoldsEvenPinned(t *testing.T) {
 				t.Fatalf("%s/%v: want a hold naming the missing scanner, got %v %q", name, level, tier, why)
 			}
 		}
+	}
+}
+
+// Review 2, finding 2: an older stored failure plus a re-approval must not
+// mask a newer failure that only reached the in-memory backstop.
+func TestU10e_NewerBackstopFailureWins(t *testing.T) {
+	t.Cleanup(unrecordedFailures.reset)
+	st, _ := store.Open(t.TempDir())
+	key := store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest}
+	t1 := time.Now().UTC().Add(-time.Hour)
+	if err := st.RecordFailedApply(store.FailedApplyRecord{FailedApplyKey: key, FailedAt: t1}); err != nil {
+		t.Fatal(err)
+	}
+	approveAt(t, st, "sonarr", u10eDigest, t1.Add(time.Minute))
+	if tier, _ := applyEligibility(u10eResult(types.RiskSafe), st, scanGate()); tier != tierPinned {
+		t.Fatal("re-approval after the stored failure releases it")
+	}
+	unrecordedFailures.add(key, t1.Add(2*time.Minute), true)
+	if tier, _ := applyEligibility(u10eResult(types.RiskSafe), st, scanGate()); tier != tierHold {
+		t.Fatal("a newer unrecorded failure must hold despite the older stored one")
+	}
+}
+
+// Review 2, finding 4: when the apply phase ran, an approved update with no
+// outcome was held and keeps notifying.
+func TestU10e_HeldApprovedKeepsNotifying(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
+	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionNeedsReview}}
+	if kept, _ := filterByApproval(st, ev, nil, true, quietLogger()); len(kept) != 1 {
+		t.Fatal("an approved update held by the apply phase must keep notifying")
+	}
+}
+
+// Review 2, finding 1: a digest with no scan report is not clean. With a real
+// report-dir source, a pinned SAFE update whose digest was never scanned is
+// blocked, never applied.
+func TestU10e_UnscannedDigestIsNotClean(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
+	gate := scanGate()
+	gate.Vulns = cve.TrivyDirSource{Dir: t.TempDir()} // empty: nothing scanned
+	stub := u10eStub(docker.HealthHealthy)
+	out := applyEligibleUpdates(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, u10eUpdater(stub), st, nil, quietLogger(), gate, api.NewMetrics(), nil)
+	if oc := out["sonarr"]; !oc.Blocked || stub.pulls != 0 {
+		t.Fatalf("an unscanned digest must be blocked, got %+v pulls=%d", oc, stub.pulls)
 	}
 }

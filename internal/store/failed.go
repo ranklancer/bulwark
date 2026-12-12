@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"sync"
 	"time"
 )
 
@@ -50,6 +51,10 @@ type failedFile struct {
 	Entries []FailedApplyRecord `json:"entries"`
 }
 
+// failedMu serialises the load-modify-write of the failed-applies file, so two
+// overlapping cycles in one process cannot drop each other's record.
+var failedMu sync.Mutex
+
 func (s *Store) failedPath() string {
 	return filepath.Join(s.DataDir, "failed-applies.json")
 }
@@ -85,6 +90,8 @@ func (s *Store) RecordFailedApply(rec FailedApplyRecord) error {
 	if rec.FailedAt.IsZero() {
 		rec.FailedAt = time.Now().UTC()
 	}
+	failedMu.Lock()
+	defer failedMu.Unlock()
 	entries, err := s.loadFailed()
 	if err != nil {
 		return err

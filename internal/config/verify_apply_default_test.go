@@ -126,3 +126,32 @@ func TestApplyVerifyDefaults_ExampleConfigStarts(t *testing.T) {
 		t.Fatalf("example under --apply: want verify on, signature block; got %+v", pol)
 	}
 }
+
+func TestVerifyWarnings_VulnBlockWithoutSource(t *testing.T) {
+	c := Defaults()
+	c.Verify.Enabled = true
+	c.Verify.Signature.Mode = "off"
+	c.Verify.Vuln.BlockThreshold = "high"
+	w := c.VerifyWarnings()
+	if len(w) != 1 || !strings.Contains(w[0], "blocked as unscanned") {
+		t.Fatalf("want the no-source advisory, got %v", w)
+	}
+	for _, typ := range []string{"", "grype", "docker-scout", "registry"} {
+		c.Security.Enabled = true
+		c.Security.CVESource = CVESourceConfig{Type: typ}
+		dir := "/var/lib/bulwark/reports"
+		switch typ {
+		case "grype":
+			c.Security.CVESource.Grype.ReportDir = dir
+		case "docker-scout":
+			c.Security.CVESource.DockerScout.ReportDir = dir
+		case "registry":
+			c.Security.CVESource.Registry.ReportDir = dir
+		default:
+			c.Security.CVESource.Trivy.ReportDir = dir
+		}
+		if got := c.VerifyWarnings(); len(got) != 0 {
+			t.Fatalf("%q with a report_dir: want no advisory, got %v", typ, got)
+		}
+	}
+}

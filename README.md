@@ -141,8 +141,9 @@ trusted identity or key in `block` mode. Everything else stays REVIEW. A pin
 stands in for the publisher's signature, so images whose publishers don't sign
 still update after review; the vulnerability and provenance axes still apply.
 A digest that failed or rolled back is remembered and is not retried until a
-human approves it again. Without a configured scanner (`verify.vuln` plus
-`security.cve_source`) nothing auto-applies and `--apply` only notifies.
+human approves it again. Without a configured scanner (`verify.vuln.block_threshold`, `security.enabled`
+and a `security.cve_source` report_dir) nothing auto-applies and `--apply` only
+notifies, and a digest with no scan report yet is blocked as unscanned.
 BREAKING never auto-applies.
 
 Trust is evaluated on two axes, and both are **fail-closed** — an axis that

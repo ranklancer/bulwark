@@ -69,14 +69,18 @@ inert.
 With `--apply`, an update auto-applies only when **all** of these hold:
 
 0. The gate runs a blocking vulnerability scan on it (`verify.vuln.block_threshold`
-   plus `security.cve_source`). Without one, nothing auto-applies, approved or
-   not, and `--apply` only notifies; the daemon says so at startup.
+   plus `security.enabled: true` and a `security.cve_source` report_dir).
+   Without one, nothing auto-applies, approved or not, and `--apply` only
+   notifies; the daemon says so at startup. A digest with no scan report yet
+   is unscanned, not clean: it is blocked until a report for it appears.
 1. It is SAFE or REVIEW (BREAKING never auto-applies), its `bulwark.*` labels
    are usable, and it has a registry digest.
 2. Either a human approved (pinned) that exact digest with `bulwark queue
    approve` (or the dashboard), **or** it is SAFE and the gate verified its
    signature against a trusted identity or key with the signature axis in
-   `block` mode. A break-glass label does not stand in for a pin.
+   `block` mode. A break-glass label does not stand in for a pin, but it can
+   still override a blocking verdict (including a vulnerability block) on an
+   update that is pinned or signed.
 3. The gate passes it. For a pinned digest the signature axis is evaluated in
    `warn` (the pin stands in for the publisher's signature, and a missing
    signature is still reported as would-block); the vulnerability and
@@ -88,8 +92,9 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    unreadable file holds every update, and a failure that cannot be written is
    held in memory until restart. Any failure counts, including a pull or
    pre-update hook failure that never touched the container, so a transient
-   registry error also needs a re-approval. Until re-approved, the update keeps
-   notifying as "needs review".
+   registry error also needs a re-approval; a shutdown that interrupts an
+   update before any rollback is not counted. Until re-approved, a held update
+   keeps notifying as "needs review", even if it was approved before.
 
 Everything else stays REVIEW and is reported as "needs review". `--apply`
 without a data dir applies nothing, because nothing can be pinned or
