@@ -288,13 +288,13 @@ Flags:`)
 		logger.Warn("run: load mount table failed; auto-snapshot disabled", "err", mtErr)
 	}
 
-	if err := enforceSnapshotApply(*apply, loaded); err != nil {
-		return fmt.Errorf("run: %w", err)
+	snapBackend, snapErr := enforceSnapshotApply(*apply, loaded, configStore, logger)
+	if snapErr != nil {
+		return fmt.Errorf("run: %w", snapErr)
 	}
 	var upd *updater.Updater
 	if *apply {
 		if dc, ok := dockerClient.(*docker.Client); ok {
-			snapBackend := buildSnapshotBackend(loaded, configStore, logger)
 			upd = &updater.Updater{
 				Docker:        dc,
 				Snapshots:     snapBackend,

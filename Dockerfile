@@ -54,9 +54,11 @@ RUN go build \
 
 # Stage 3: Minimal runtime. ca-certificates for TLS to registries;
 # tzdata so the cron + maintenance-window evaluator handles local time
-# correctly when the operator sets TZ.
+# correctly when the operator sets TZ. zfs, btrfs-progs and restic are the
+# userspace tools the CLI snapshot backends shell out to; the proxmox
+# backend is HTTP and needs nothing.
 FROM alpine:3.20
-RUN apk add --no-cache ca-certificates tzdata && \
+RUN apk add --no-cache ca-certificates tzdata zfs btrfs-progs restic && \
     addgroup -S bulwark && adduser -S -G bulwark bulwark && \
     mkdir -p /config /data && chown -R bulwark:bulwark /config /data
 
