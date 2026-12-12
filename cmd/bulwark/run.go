@@ -340,7 +340,7 @@ Flags:`)
 		upd.Verify = verifyGate
 	}
 
-	scanJob := func(ctx context.Context) error {
+	scanJob := serializeScans(func(ctx context.Context) error {
 		if dockerClient == nil {
 			return nil
 		}
@@ -432,7 +432,7 @@ Flags:`)
 			"security_urgent", securityUrgent,
 		)
 		return nil
-	}
+	})
 
 	// digestJob is the cron-driven flush that runs in its own scheduler
 	// goroutine when digest mode is configured.
@@ -545,6 +545,9 @@ Flags:`)
 		// classification changes propagate automatically; the only
 		// subsystem that needs a kick is the cron scheduler.
 		PinnedSettings: pinnedSettings(schedFlags, flagPassed(fs, "health-timeout"), flagPassed(fs, "v")),
+		CheckEffective: func(c *config.Config) error {
+			return checkHealthWithFlag(c, *healthTimeout, flagPassed(fs, "health-timeout"))
+		},
 		ReloadConfig: func() {
 			if schedulerSetCron == nil || configStore == nil {
 				return
@@ -881,6 +884,40 @@ func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet 
 	}
 	out.HealthSettings = hs
 	return out, nil
+}
+
+// serializeScans makes scan cycles run one at a time. The scheduler and
+// POST /api/v1/scans both call the scan job; without this a manual scan
+// could overlap a scheduled one and apply (or roll back) the same
+// container twice, and both would write the shared updater's health
+// settings. A caller waits for the running cycle and gives up when its
+// context ends.
+func serializeScans(job func(context.Context) error) func(context.Context) error {
+	sem := make(chan struct{}, 1)
+	return func(ctx context.Context) error {
+		select {
+		case sem <- struct{}{}:
+		case <-ctx.Done():
+			return fmt.Errorf("waiting for the running scan: %w", ctx.Err())
+		}
+		defer func() { <-sem }()
+		return job(ctx)
+	}
+}
+
+// checkHealthWithFlag reports whether the health settings of c still work
+// with the --health-timeout flag the daemon was started with. When the flag
+// pins the timeout, a dashboard interval/threshold/grace that only fits a
+// longer timeout would otherwise be accepted and then dropped at every
+// scan (resolveHealth fails and the previous values stay in effect).
+func checkHealthWithFlag(c *config.Config, flagTimeout time.Duration, flagSet bool) error {
+	if _, err := resolveHealth(c, flagTimeout, flagSet); err != nil {
+		if flagSet {
+			return fmt.Errorf("%w (health.timeout is pinned to %s by the --health-timeout command-line flag)", err, flagTimeout)
+		}
+		return err
+	}
+	return nil
 }
 
 // checkHealthTimeoutFlag bounds --health-timeout like health.timeout and
