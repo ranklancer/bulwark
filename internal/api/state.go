@@ -99,6 +99,11 @@ type StateHandler struct {
 	// most subsystems read configstore at use-time anyway.
 	ReloadConfig func()
 
+	// PinnedSettings lists dashboard-editable settings that an explicit CLI
+	// flag overrides (flag > dashboard > config file > default). GET settings
+	// exposes them and a PATCH touching one returns a warning. nil means none.
+	PinnedSettings []PinnedSetting
+
 	// HostDetection, when set, overrides the live host probe with a
 	// fixture. nil means GET /api/v1/host runs detect.Detect() against
 	// the real filesystem at request time. Set in tests + when the

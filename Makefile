@@ -1,5 +1,5 @@
 # Bulwark developer targets.
-.PHONY: build test vet fmt gate smoke tools lint vuln sec cover gate-full fuzz integration check-commit-identity
+.PHONY: build test vet fmt gate smoke tools lint vuln sec cover gate-full fuzz integration check-commit-identity print-golangci-lint-version print-govulncheck-version print-gosec-version
 
 build:
 	go build ./...
@@ -30,14 +30,24 @@ smoke:
 # ---------------------------------------------------------------------------
 # Pipeline-hardening tooling.
 #
-# Versions are PINNED. The dev box bakes Go 1.22.12 with GOTOOLCHAIN=local,
-# so `@latest` (which now requires Go >= 1.23) fails the toolchain gate. Bump
-# these deliberately. Install with `make tools`.
+# Versions are PINNED; bump them deliberately. The Go toolchain itself is
+# pinned once, by the `toolchain` directive in go.mod, and CI reads it from
+# there (setup-go `go-version-file: go.mod`). Each tool here must build on
+# that toolchain: gosec < v2.24 does not build on go1.26. Install with
+# `make tools`.
 GOLANGCI_LINT_VERSION ?= v1.64.8
-GOVULNCHECK_VERSION   ?= v1.1.4
-GOSEC_VERSION         ?= v2.20.0
+GOVULNCHECK_VERSION   ?= v1.11.0
+GOSEC_VERSION         ?= v2.30.0
 COVER_MIN             ?= 74.0
 GOBIN                 ?= $(shell go env GOPATH)/bin
+
+# Single source for the CI install steps, so CI and `make tools` cannot drift.
+print-golangci-lint-version:
+	@echo $(GOLANGCI_LINT_VERSION)
+print-govulncheck-version:
+	@echo $(GOVULNCHECK_VERSION)
+print-gosec-version:
+	@echo $(GOSEC_VERSION)
 
 tools:
 	go install github.com/golangci/golangci-lint/cmd/golangci-lint@$(GOLANGCI_LINT_VERSION)
@@ -49,19 +59,17 @@ lint:
 	@command -v $(GOBIN)/golangci-lint >/dev/null 2>&1 || { echo "golangci-lint missing — run: make tools"; exit 1; }
 	$(GOBIN)/golangci-lint run ./...
 
-# Supply-chain vulnerability scan (ADVISORY on this box). Reports only vulns
-# the code actually reaches. Currently red due to Go 1.22.12 stdlib CVEs — a
-# toolchain-patch decision for the maintainer, not a repo fix. Re-add to gate-full once
-# the Go patch level is bumped.
+# Supply-chain vulnerability scan. Reports only vulns the code actually
+# reaches. CI runs the stricter scripts/govulncheck-gate.sh (fails on any
+# non-stdlib module finding, reachable or not) on every PR and post-merge.
 vuln:
 	@command -v $(GOBIN)/govulncheck >/dev/null 2>&1 || { echo "govulncheck missing — run: make tools"; exit 1; }
 	$(GOBIN)/govulncheck ./...
 
-# Security static analysis (ADVISORY — not yet a blocking gate). The current
-# 21 findings (file/dir perms, subprocess exec, TLS, file-by-variable) sit in
-# the security-sensitive capture/store/registry paths and are under review;
-# see internal engineering notes "Pipeline hardening — gosec triage". Do not wire into
-# gate-full until each finding is fixed or justified with a #nosec rationale.
+# Security static analysis (not yet a required check). CI runs it on every PR
+# (job `gosec`) so findings are visible; it goes red until each finding is
+# fixed or justified with a #nosec rationale (see internal engineering notes
+# "Pipeline hardening — gosec triage"). Do not wire into gate-full until then.
 sec:
 	@command -v $(GOBIN)/gosec >/dev/null 2>&1 || { echo "gosec missing — run: make tools"; exit 1; }
 	$(GOBIN)/gosec -quiet ./...
@@ -78,12 +86,11 @@ cover:
 
 # Extended gate: base gate + static analysis + coverage floor.
 #
-# vuln and sec are ADVISORY (run them, but not blocking) until two decisions land:
-#   - vuln: govulncheck flags 35 Go *stdlib* CVEs tied to the pinned Go 1.22.12
-#           toolchain being behind on patch releases (bulwark's own deps are
-#           clean/non-affecting). Resolving them means bumping the Go patch
-#           level, which collides with GOTOOLCHAIN=local — an infra call for the maintainer.
-#   - sec : 21 gosec findings in the capture/store/registry security paths
+# vuln and sec run as their own CI jobs on every PR but are not part of
+# gate-full yet:
+#   - vuln: clean on the go.mod toolchain (go1.26.12) with brotli >= v1.2.7;
+#           making the `govulncheck` job required is a maintainer decision.
+#   - sec : gosec findings in the capture/store/registry security paths
 #           need triage (fix or #nosec rationale). See internal engineering notes.
 gate-full: gate lint cover
 

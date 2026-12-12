@@ -1,8 +1,10 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 
@@ -428,4 +430,64 @@ func contains(s, sub string) bool {
 		}
 	}
 	return false
+}
+
+// A bulwark.* label we cannot honour (unknown, not implemented, or a bad
+// value) must HOLD the container (never auto-apply) but keep scanning, so the
+// update/security notification still fires.
+func TestScan_UnsupportedLabel_HeldButStillClassified(t *testing.T) {
+	for _, labels := range []map[string]string{
+		{"bulwark.schedule": "0 3 * * 0"},
+		{"bulwark.policy.major": "safe"},
+		{"bulwark.enabled": "false"}, // typo of bulwark.enable
+		{"bulwark.risk": "scary"},
+	} {
+		fd := &fakeDocker{
+			containers: []docker.Container{{
+				ID: "c1", Name: "app", Image: "ghcr.io/owner/app:1.2.3", ImageID: "sha256:local",
+				Labels: labels,
+			}},
+			images: map[string]*docker.ImageInspect{
+				"sha256:local": {RepoDigests: []string{"ghcr.io/owner/app@sha256:old"}},
+			},
+		}
+		fr := &fakeRegistry{digests: map[string]string{"ghcr.io/owner/app:1.2.3": "sha256:new"}}
+		var logs bytes.Buffer
+		s := newScanner(t, fd, fr, nil)
+		s.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+		results, _ := s.Scan(context.Background(), false)
+		r := results[0]
+		if r.Skipped || r.Assessment == nil || !r.HasUpdate() {
+			t.Fatalf("labels %v: want classified with update, got skipped=%v assessment=%v", labels, r.Skipped, r.Assessment)
+		}
+		if len(r.LabelProblems) == 0 || r.Assessment.Level < types.RiskReview {
+			t.Errorf("labels %v: want problems recorded and level>=REVIEW, got %v / %v", labels, r.LabelProblems, r.Assessment.Level)
+		}
+		if !contains(r.Assessment.Rationale, "HELD") || !contains(r.Assessment.Rationale, "bulwark.") {
+			t.Errorf("labels %v: rationale does not surface the problem: %q", labels, r.Assessment.Rationale)
+		}
+		if !contains(logs.String(), "level=WARN") || !contains(logs.String(), "container=app") {
+			t.Errorf("labels %v: no per-container warning logged: %q", labels, logs.String())
+		}
+	}
+}
+
+// An excluded container is skipped without the per-cycle label warning.
+func TestScan_ExcludedContainer_NoLabelWarning(t *testing.T) {
+	fd := &fakeDocker{containers: []docker.Container{{
+		ID: "c1", Name: "app", Image: "ghcr.io/owner/app:1.2.3", ImageID: "sha256:local",
+		Labels: map[string]string{"bulwark.bogus": "x"},
+	}}}
+	var logs bytes.Buffer
+	s := newScanner(t, fd, &fakeRegistry{}, nil)
+	s.Config = config.Defaults()
+	s.Config.Exclude.Containers = []string{"app"}
+	s.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+	results, _ := s.Scan(context.Background(), false)
+	if !results[0].Skipped {
+		t.Fatalf("want skipped, got %+v", results[0])
+	}
+	if contains(logs.String(), "unusable bulwark label") {
+		t.Errorf("excluded container warned: %q", logs.String())
+	}
 }

@@ -1,7 +1,9 @@
 package docker
 
 import (
+	"strings"
 	"testing"
+	"time"
 
 	"github.com/ranklancer/bulwark/pkg/types"
 )
@@ -26,8 +28,8 @@ func TestParseLabels_OptOut(t *testing.T) {
 		t.Error("bulwark.enable=no should disable")
 	}
 	got = ParseLabels(map[string]string{"bulwark.enable": "garbage"})
-	if !got.Enabled {
-		t.Error("unparseable bulwark.enable should fall back to enabled (opt-out)")
+	if len(got.Problems) != 1 {
+		t.Errorf("unparseable bulwark.enable must be reported as a problem (fail closed), got %v", got.Problems)
 	}
 }
 
@@ -35,41 +37,53 @@ func TestParseLabels_AllOverrides(t *testing.T) {
 	in := map[string]string{
 		"bulwark.enable":           "true",
 		"bulwark.risk":             "review",
-		"bulwark.schedule":         "0 3 * * 0",
 		"bulwark.hook.pre-update":  "/hooks/pre.sh",
 		"bulwark.hook.post-update": "/hooks/post.sh",
 		"bulwark.hook.rollback":    "/hooks/rb.sh",
 		"bulwark.health.timeout":   "300s",
 		"bulwark.snapshot.dataset": "pool/docker/myapp",
-		"bulwark.policy.patch":     "safe",
-		"bulwark.policy.minor":     "review",
-		"bulwark.policy.major":     "breaking",
-		"bulwark.unrecognized":     "something",
+		"bulwark.snapshot.auto":    "true",
 		"unrelated":                "ignored",
 	}
 	got := ParseLabels(in)
+	if len(got.Problems) != 0 {
+		t.Fatalf("valid labels produced problems: %v", got.Problems)
+	}
 	if got.RiskOverride != types.RiskReview {
 		t.Errorf("RiskOverride = %v", got.RiskOverride)
-	}
-	if got.Schedule != "0 3 * * 0" {
-		t.Errorf("Schedule = %q", got.Schedule)
 	}
 	if got.PreUpdateHook != "/hooks/pre.sh" || got.PostUpdateHook != "/hooks/post.sh" || got.RollbackHook != "/hooks/rb.sh" {
 		t.Errorf("hooks = %+v", got)
 	}
-	if got.HealthTimeout != "300s" {
-		t.Errorf("HealthTimeout = %q", got.HealthTimeout)
+	if got.HealthTimeout != 300*time.Second {
+		t.Errorf("HealthTimeout = %v", got.HealthTimeout)
 	}
-	if got.SnapshotDataset != "pool/docker/myapp" {
-		t.Errorf("SnapshotDataset = %q", got.SnapshotDataset)
+	if got.SnapshotDataset != "pool/docker/myapp" || !got.SnapshotAuto {
+		t.Errorf("snapshot = %q auto=%v", got.SnapshotDataset, got.SnapshotAuto)
 	}
-	if got.PolicyPatch != types.RiskSafe || got.PolicyMinor != types.RiskReview || got.PolicyMajor != types.RiskBreaking {
-		t.Errorf("policy overrides = %+v", got)
+}
+
+// Every bulwark.* label with no consumer (or a bad value) is a Problem so the
+// scanner can fail closed; non-bulwark labels are never reported.
+func TestParseLabels_ProblemsFailClosed(t *testing.T) {
+	cases := map[string]string{
+		"bulwark.schedule":       "0 3 * * 0", // removed: per-container cron has no consumer
+		"bulwark.policy.patch":   "safe",      // removed: per-container policy has no consumer
+		"bulwark.policy.major":   "safe",
+		"bulwark.unrecognized":   "x",
+		"bulwark.enabled":        "false", // typo of bulwark.enable
+		"bulwark.risk":           "scary",
+		"bulwark.enable":         "flase",
+		"bulwark.health.timeout": "soon",
+		"bulwark.snapshot.auto":  "maybe",
 	}
-	if got.Extra["unrecognized"] != "something" {
-		t.Errorf("Extra missing unrecognized label: %+v", got.Extra)
+	for k, v := range cases {
+		got := ParseLabels(map[string]string{k: v, "unrelated": "x"})
+		if len(got.Problems) != 1 || !strings.Contains(got.Problems[0], k) {
+			t.Errorf("%s=%s: Problems = %v, want exactly one naming the label", k, v, got.Problems)
+		}
 	}
-	if _, present := got.Extra["unrelated"]; present {
-		t.Errorf("non-bulwark label leaked into Extra: %+v", got.Extra)
+	if got := ParseLabels(map[string]string{"bulwark.health.timeout": "-5s"}); len(got.Problems) != 1 {
+		t.Errorf("non-positive health timeout must be a problem: %v", got.Problems)
 	}
 }

@@ -89,6 +89,9 @@ Flags:`)
 		return errors.New("scan: unexpected positional arguments")
 	}
 
+	if err := checkHealthTimeoutFlag(*healthTimeout); err != nil {
+		return fmt.Errorf("scan: %w", err)
+	}
 	logger := slog.New(slog.NewTextHandler(stderr, &slog.HandlerOptions{Level: levelFor(*verbose)}))
 
 	// --- Wire up the classifier from config ----------------------------------
@@ -101,6 +104,7 @@ Flags:`)
 		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
+		logger = newLogger(stderr, loaded, *verbose)
 		if !flagPassed(fs, "docker-host") && loaded.Docker.Host != "" {
 			*dockerHost = loaded.Docker.Host
 		}
@@ -157,6 +161,7 @@ Flags:`)
 		return fmt.Errorf("scan: %w", cveErr)
 	}
 	scn := &scanner.Scanner{
+		Logger:       logger,
 		Docker:       dockerClient,
 		Registry:     regClient,
 		Notes:        notesFetcher,
@@ -203,6 +208,11 @@ Flags:`)
 				Logger:        logger,
 				HealthTimeout: *healthTimeout,
 			}
+			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
+			if err != nil {
+				return fmt.Errorf("scan: health settings: %w", err)
+			}
+			hs.applyTo(upd)
 			// verify-before-pull (the verify-before-pull design): --apply must respect the same trust
 			// gate the daemon uses; without this, scan --apply would silently
 			// pull unverified images.

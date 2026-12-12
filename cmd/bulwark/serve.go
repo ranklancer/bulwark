@@ -96,6 +96,10 @@ Flags:`)
 		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
+		if !loaded.API.Enabled {
+			return errors.New("serve: api.enabled is false in the config; `bulwark serve` has nothing to serve")
+		}
+		logger = newLogger(stderr, loaded, *verbose)
 		// YAML can override the listen address and DIUN token when the
 		// flag wasn't explicitly set.
 		if !flagPassed(fs, "listen") && loaded.API.Listen != "" {
