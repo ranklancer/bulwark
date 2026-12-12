@@ -27,7 +27,7 @@ type VersionEvidence struct {
 // legitimately move to a different upstream version. A tag is precise only
 // when it parses as a full major.minor.patch version whose suffix, if any,
 // is made solely of recognised pre-release tokens (numbers, and rc, alpha,
-// beta, pre with an optional number) or a LinuxServer.io -lsN marker.
+// beta, pre carrying a number) or a LinuxServer.io -lsN marker.
 // Everything else floats: "16", "16.3", "stable", "lts", "3.19-alpine",
 // "1.2.3-stable", "1.2.3-alpine", "1.2.3-foo". An unrecognised suffix word
 // is not proof of a fixed version, so it fails closed. "latest" has its own
@@ -42,18 +42,34 @@ func IsFloatingTag(tag string) bool {
 	if !ok {
 		return true
 	}
-	for _, tok := range strings.FieldsFunc(strings.ToLower(v.Prerelease+"."+v.Build), func(r rune) bool {
+	suffix := strings.ToLower(v.Prerelease + "." + v.Build)
+	toks := strings.FieldsFunc(suffix, func(r rune) bool {
 		return r == '-' || r == '.' || r == '_' || r == '+'
-	}) {
-		if !preciseSuffixRE.MatchString(tok) {
+	})
+	if strings.ContainsAny(tag[len(tag)-1:], "-._+") || (len(toks) == 0 && (v.Prerelease != "" || v.Build != "")) {
+		return true // a suffix of separators only is still unrecognised
+	}
+	for i, tok := range toks {
+		switch {
+		case numericTokenRE.MatchString(tok), numberedPreRE.MatchString(tok):
+		case barePreRE.MatchString(tok) && i+1 < len(toks) && numericTokenRE.MatchString(toks[i+1]):
+			// "beta.2": the number follows as its own token.
+		default:
 			return true
 		}
 	}
 	return false
 }
 
-// preciseSuffixRE matches the suffix tokens that keep a version tag precise.
-var preciseSuffixRE = regexp.MustCompile(`^(\d+|(rc|alpha|beta|pre)\d*)$`)
+// Suffix tokens that keep a version tag precise: a number, a numbered
+// pre-release word ("rc1"), or a pre-release word followed by a numeric token
+// ("beta.2"). A bare "rc" or "beta" floats: publishers move such tags along
+// rc1, rc2, ...
+var (
+	numericTokenRE = regexp.MustCompile(`^\d+$`)
+	numberedPreRE  = regexp.MustCompile(`^(rc|alpha|beta|pre)\d+$`)
+	barePreRE      = regexp.MustCompile(`^(rc|alpha|beta|pre)$`)
+)
 
 // labelVersion is a loosely parsed version label: one or more dot-separated
 // numeric components and whatever follows them.
