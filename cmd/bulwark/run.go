@@ -340,7 +340,7 @@ Flags:`)
 		upd.Verify = verifyGate
 	}
 
-	scanJob := serializeScans(func(ctx context.Context) error {
+	scans := serializeScans(func(ctx context.Context) error {
 		if dockerClient == nil {
 			return nil
 		}
@@ -356,8 +356,8 @@ Flags:`)
 			effectiveClassifier = effective.ClassifierConfig()
 		}
 		// Health settings: push the merged health.* values onto the
-		// long-lived Updater. Scans run sequentially in a single
-		// goroutine, so this write is race-free in practice; the
+		// long-lived Updater. serializeScans runs one cycle at a time
+		// (scheduler and manual trigger alike), so this write is race-free; the
 		// updater reads these fresh in its waitForHealthy helper.
 		// Precedence for the timeout: explicit --health-timeout > dashboard
 		// (UI) override > config file > built-in default.
@@ -433,6 +433,7 @@ Flags:`)
 		)
 		return nil
 	})
+	scanJob := scans.Run
 
 	// digestJob is the cron-driven flush that runs in its own scheduler
 	// goroutine when digest mode is configured.
@@ -531,8 +532,8 @@ Flags:`)
 		Logger:           logger,
 		Auth:             wrappedAuth,
 		Sessions:         sessions,
-		SessionInnerAuth: auth,    // bare; cookie can't renew itself
-		TriggerScan:      scanJob, // POST /api/v1/scans queue-jumps the next periodic firing
+		SessionInnerAuth: auth,         // bare; cookie can't renew itself
+		TriggerScan:      scans.TryRun, // POST /api/v1/scans queue-jumps the next periodic firing; skipped while a scan runs
 		Dispatcher:       dispatcher,
 		Registry:         notifierRegistry,
 		LoadedConfig:     loaded,
@@ -886,23 +887,45 @@ func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet 
 	return out, nil
 }
 
-// serializeScans makes scan cycles run one at a time. The scheduler and
-// POST /api/v1/scans both call the scan job; without this a manual scan
+// errScanRunning is returned by a manual scan trigger while a scan runs.
+var errScanRunning = errors.New("a scan is already running; this trigger was skipped")
+
+// serializedScans makes scan cycles run one at a time. The scheduler and
+// POST /api/v1/scans both run the scan job; without this a manual scan
 // could overlap a scheduled one and apply (or roll back) the same
 // container twice, and both would write the shared updater's health
-// settings. A caller waits for the running cycle and gives up when its
-// context ends.
-func serializeScans(job func(context.Context) error) func(context.Context) error {
-	sem := make(chan struct{}, 1)
-	return func(ctx context.Context) error {
-		select {
-		case sem <- struct{}{}:
-		case <-ctx.Done():
-			return fmt.Errorf("waiting for the running scan: %w", ctx.Err())
-		}
-		defer func() { <-sem }()
-		return job(ctx)
+// settings.
+type serializedScans struct {
+	sem chan struct{}
+	job func(context.Context) error
+}
+
+func serializeScans(job func(context.Context) error) *serializedScans {
+	return &serializedScans{sem: make(chan struct{}, 1), job: job}
+}
+
+// Run waits for a running cycle (the scheduler), giving up when ctx ends.
+func (s *serializedScans) Run(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+	case <-ctx.Done():
+		return fmt.Errorf("waiting for the running scan: %w", ctx.Err())
 	}
+	defer func() { <-s.sem }()
+	return s.job(ctx)
+}
+
+// TryRun runs a cycle only when none is running (a manual trigger): the
+// running cycle is already current, and queueing triggers behind it would
+// pile up goroutines and start each scan with part of its deadline spent.
+func (s *serializedScans) TryRun(ctx context.Context) error {
+	select {
+	case s.sem <- struct{}{}:
+	default:
+		return errScanRunning
+	}
+	defer func() { <-s.sem }()
+	return s.job(ctx)
 }
 
 // checkHealthWithFlag reports whether the health settings of c still work

@@ -325,6 +325,11 @@ func TestStateAPI_PatchSettings_CheckEffectiveRejects(t *testing.T) {
 	if code, body := patchSection(t, h, "health", `{"threshold":2}`); code != http.StatusOK {
 		t.Fatalf("an accepted patch: status=%d body=%s", code, body)
 	}
+	// Only health patches are checked against the flags.
+	h.CheckEffective = func(*config.Config) error { return errors.New("health does not fit") }
+	if code, body := patchSection(t, h, "classification", `{}`); code != http.StatusOK {
+		t.Fatalf("a non-health patch must not fail the health check: status=%d body=%s", code, body)
+	}
 }
 
 // Only one JSON value, then end of input: trailing data of any kind,

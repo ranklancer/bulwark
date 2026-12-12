@@ -211,7 +211,10 @@ func (h *StateHandler) patchSettingsSection(w http.ResponseWriter, r *http.Reque
 			if err := merged.Validate(); err != nil {
 				return err
 			}
-			if h.CheckEffective != nil {
+			// Only a health patch is checked against the CLI flags: a
+			// patch to another section leaves the health values the
+			// daemon already runs with unchanged.
+			if h.CheckEffective != nil && section == "health" {
 				return h.CheckEffective(merged)
 			}
 			return nil

@@ -325,7 +325,7 @@ func TestCheckHealthWithFlag_PinnedTimeout(t *testing.T) {
 func TestSerializeScans(t *testing.T) {
 	var running, maxRunning int32
 	release := make(chan struct{})
-	job := serializeScans(func(context.Context) error {
+	scans := serializeScans(func(context.Context) error {
 		n := atomic.AddInt32(&running, 1)
 		for {
 			m := atomic.LoadInt32(&maxRunning)
@@ -340,18 +340,26 @@ func TestSerializeScans(t *testing.T) {
 	var wg sync.WaitGroup
 	for i := 0; i < 3; i++ {
 		wg.Add(1)
-		go func() { defer wg.Done(); _ = job(context.Background()) }()
+		go func() { defer wg.Done(); _ = scans.Run(context.Background()) }()
 	}
 	// A caller whose context ends while a scan runs gives up.
 	time.Sleep(20 * time.Millisecond)
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Millisecond)
 	defer cancel()
-	if err := job(ctx); !errors.Is(err, context.DeadlineExceeded) {
+	if err := scans.Run(ctx); !errors.Is(err, context.DeadlineExceeded) {
 		t.Fatalf("waiting caller: err = %v, want deadline exceeded", err)
+	}
+	// A manual trigger does not queue behind the running scan.
+	if err := scans.TryRun(context.Background()); !errors.Is(err, errScanRunning) {
+		t.Fatalf("manual trigger during a scan: err = %v, want errScanRunning", err)
 	}
 	close(release)
 	wg.Wait()
 	if maxRunning != 1 {
 		t.Fatalf("%d scans ran at once, want 1", maxRunning)
+	}
+	// Idle: a manual trigger runs.
+	if err := scans.TryRun(context.Background()); err != nil {
+		t.Fatalf("manual trigger when idle: %v", err)
 	}
 }

@@ -104,7 +104,7 @@ type StateHandler struct {
 	// exposes them and a PATCH touching one returns a warning. nil means none.
 	PinnedSettings []PinnedSetting
 
-	// CheckEffective, when set, validates the merged config of a PATCH
+	// CheckEffective, when set, validates the merged config of a health PATCH
 	// the way the daemon will run it, CLI flags included (e.g. dashboard
 	// health interval/threshold against a --health-timeout pin). A patch
 	// it rejects is refused with 400, so a setting is never saved only
