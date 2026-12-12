@@ -131,7 +131,7 @@ func TestScanApply_VerifyEnabled_UsesDigestPinnedRef(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	)
 	if err != nil {
@@ -413,7 +413,7 @@ func TestScanApply_SelfPinningLoop_SecondCycleTargetsFreshDigest(t *testing.T) {
 	}
 	var stdout, stderr bytes.Buffer
 	err := cmdScanWith(
-		[]string{"--no-fetch-notes", "--no-color", "--notify", "--apply"},
+		withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--notify", "--apply"),
 		&stdout, &stderr, deps,
 	)
 	if err != nil {
