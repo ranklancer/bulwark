@@ -56,6 +56,19 @@ var notImplemented = []notImplementedKey{
 	{"security.cve_source.registry.server_url", "CVE server mode"},
 }
 
+// removedKeys are schema paths that older example configs or docs advertised
+// but that never had a consumer and were deleted. They are reported with a
+// migration hint instead of a bare "unknown key".
+var removedKeys = map[string]string{
+	"snapshots.zfs":             "snapshots.zfs was removed: pick the dataset per container with the bulwark.snapshot.dataset label (or the dashboard override); delete it",
+	"snapshots.btrfs":           "snapshots.btrfs was removed: pick the subvolume per container with the bulwark.snapshot.dataset label (or the dashboard override); delete it",
+	"snapshots.retention":       "snapshots.retention was removed: it never had an effect; delete it",
+	"capture.require_index":     "capture.require_index was removed: use the --require-index flag (default true) on capture/reconcile",
+	"capture.lockfile":          "capture.lockfile was removed: the pin file is always pins.json under --data-dir; delete it",
+	"capture.apply":             "capture.apply was removed: capture is a dry run unless you pass --apply on that run",
+	"api.rate_limit_per_minute": "api.rate_limit_per_minute was removed: the API rate limit is built in and not configurable; delete it",
+}
+
 // NotImplementedPaths returns the schema paths currently on the
 // not-implemented list (for docs and tests).
 func NotImplementedPaths() []string {
@@ -163,6 +176,15 @@ func decodeStrict(src []byte, cfg *Config) error {
 	if err := dec.Decode(cfg); err != nil && !errors.Is(err, io.EOF) {
 		return err
 	}
+	// Only one document is supported: anything after the first would be
+	// silently ignored.
+	var extra yaml.Node
+	if err := dec.Decode(&extra); !errors.Is(err, io.EOF) {
+		if err != nil {
+			return err
+		}
+		return errors.New("multiple YAML documents not supported: remove everything after the first '---'")
+	}
 	return nil
 }
 
@@ -211,6 +233,10 @@ func unknownKeys(n *yaml.Node, t reflect.Type, path string) []string {
 				}
 				ft, ok := fields[k.Value]
 				if !ok {
+					if hint, gone := removedKeys[join(path, k.Value)]; gone {
+						out = append(out, fmt.Sprintf("%s (line %d)", hint, k.Line))
+						continue
+					}
 					msg := fmt.Sprintf("unknown config key %q (line %d)", join(path, k.Value), k.Line)
 					if s := nearest(k.Value, fields); s != "" {
 						msg += fmt.Sprintf("; did you mean %q?", join(path, s))

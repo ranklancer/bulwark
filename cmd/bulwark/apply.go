@@ -281,6 +281,9 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, logger *slog
 // eligibleForApply implements the SAFE-or-approved-REVIEW rule. A nil store
 // disables the approval lookup, which means only SAFE updates qualify.
 func eligibleForApply(r scanner.Result, st *store.Store) bool {
+	if len(r.LabelProblems) > 0 {
+		return false // unusable bulwark.* labels: held, never auto-applied
+	}
 	switch r.Assessment.Level {
 	case types.RiskSafe:
 		return true

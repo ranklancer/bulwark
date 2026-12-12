@@ -120,6 +120,7 @@ Flags:`)
 
 	// --- Config + classifier --------------------------------------------
 	var loaded *config.Config
+	var schedFlags scheduleFlags
 	cfg := classifier.DefaultConfig()
 	if *configPath != "" {
 		c, err := config.Load(*configPath)
@@ -140,7 +141,12 @@ Flags:`)
 		if !flagPassed(fs, "diun-token") && loaded.API.DIUN.Token != "" {
 			*diunToken = loaded.API.DIUN.Token
 		}
-		// Config.Load already validated the schedule values.
+		// Config.Load already validated the schedule values. Remember the raw
+		// flag state: ReloadConfig must resolve with the same inputs.
+		schedFlags = scheduleFlags{
+			cronSet: flagPassed(fs, "cron"), intervalSet: flagPassed(fs, "scan-interval"),
+			cron: *scanCron, interval: *scanInterval,
+		}
 		*scanCron, *scanInterval = resolveSchedule(loaded, flagPassed(fs, "cron"), flagPassed(fs, "scan-interval"), *scanCron, *scanInterval)
 		if !flagPassed(fs, "dedup-ttl") && loaded.API.DIUN.DedupTTL != "" {
 			if d, err := time.ParseDuration(loaded.API.DIUN.DedupTTL); err == nil {
@@ -216,6 +222,10 @@ Flags:`)
 			logger.Warn("run: configstore unavailable — UI-driven notifier config disabled", "err", err)
 		} else {
 			configStore = cs
+			// The dashboard's logging override lives in the configstore, which
+			// only opens now; rebuild the logger from the merged config so it
+			// applies (later changes still need a restart).
+			logger = newLoggerWithOverrides(stderr, loaded, cs, *verbose)
 		}
 	}
 	notifierRegistry, err := notifier.NewRegistry(notifiers, configStore, logger, 30*time.Second)
@@ -376,6 +386,7 @@ Flags:`)
 			}
 		}
 		scn := &scanner.Scanner{
+			Logger:       logger,
 			Docker:       dockerClient,
 			Registry:     regClient,
 			Notes:        notesFetcher,
@@ -515,6 +526,9 @@ Flags:`)
 	// without docker doesn't build a scheduler, so the variable stays
 	// nil and reload is silently a no-op for the schedule section.
 	var schedulerSetCron func(*scheduler.CronSchedule)
+	// activeSched is the schedule the scheduler was started with; only
+	// ReloadConfig (serialised by the API handler) mutates it afterwards.
+	var activeSched activeSchedule
 
 	// Cache one host-detection pass for the daemon's lifetime. Probes
 	// are cheap but deterministic across the run is nicer for the
@@ -550,20 +564,8 @@ Flags:`)
 			if schedulerSetCron == nil || configStore == nil {
 				return
 			}
-			settings := configStore.Settings()
-			effective := loaded.WithUISettings(settings.ToUISettings())
-			expr := effective.Schedule.Check
-			if expr == "" {
-				schedulerSetCron(nil)
-				return
-			}
-			parsed, err := scheduler.ParseCron(expr)
-			if err != nil {
-				logger.Warn("run: ignoring invalid schedule.check override", "expr", expr, "err", err)
-				return
-			}
-			schedulerSetCron(parsed)
-			logger.Info("run: scheduler cron hot-reloaded", "expr", expr)
+			effective := loaded.WithUISettings(configStore.Settings().ToUISettings())
+			reloadSchedule(effective, schedFlags, &activeSched, schedulerSetCron, logger)
 		},
 	}
 	srv := api.NewServer(*listen, diun, state, api.DefaultRateLimiter(), metrics, logger)
@@ -609,6 +611,7 @@ Flags:`)
 		cronSchedule = parsed
 	}
 
+	activeSched = activeSchedule{cron: *scanCron, interval: *scanInterval}
 	scheduleDescr := scanInterval.String()
 	if cronSchedule != nil {
 		scheduleDescr = "cron " + cronSchedule.String()
@@ -750,6 +753,19 @@ func newLogger(w io.Writer, cfg *config.Config, verbose bool) *slog.Logger {
 	return slog.New(slog.NewTextHandler(w, opts))
 }
 
+// newLoggerWithOverrides builds the daemon logger from the file config merged
+// with the dashboard (configstore) logging override.
+func newLoggerWithOverrides(w io.Writer, loaded *config.Config, cs *configstore.Store, verbose bool) *slog.Logger {
+	base := loaded
+	if base == nil {
+		base = config.Defaults()
+	}
+	if cs != nil {
+		base = base.WithUISettings(cs.Settings().ToUISettings())
+	}
+	return newLogger(w, base, verbose)
+}
+
 // resolveSchedule applies the schedule precedence: an explicitly passed flag
 // beats the config file, and the config file beats the built-in default.
 // --cron wins over everything; an explicit --scan-interval also suppresses a
@@ -770,6 +786,47 @@ func resolveSchedule(cfg *config.Config, cronFlagSet, intervalFlagSet bool, cron
 		cron = cfg.Schedule.Check
 	}
 	return cron, interval
+}
+
+// scheduleFlags is the command-line schedule state captured at startup, so a
+// config reload resolves precedence with the same inputs as startup.
+type scheduleFlags struct {
+	cronSet, intervalSet bool
+	cron                 string
+	interval             time.Duration
+}
+
+// activeSchedule is the schedule the running scheduler was started with.
+type activeSchedule struct {
+	cron     string
+	interval time.Duration
+}
+
+// reloadSchedule applies a dashboard/config change to the running scheduler.
+// The schedule goes through resolveSchedule with the startup flag bits, and is
+// only touched when the resolved result differs from what is running. The
+// scheduler can swap one cron expression for another at runtime but cannot
+// switch between cron and interval mode (SetCron(nil) stops the loop), so such
+// a change is refused with a warning and the startup schedule is kept.
+func reloadSchedule(eff *config.Config, f scheduleFlags, active *activeSchedule, setCron func(*scheduler.CronSchedule), logger *slog.Logger) {
+	cron, interval := resolveSchedule(eff, f.cronSet, f.intervalSet, f.cron, f.interval)
+	if cron == active.cron && (cron != "" || interval == active.interval) {
+		return
+	}
+	if active.cron == "" || cron == "" {
+		logger.Warn("run: schedule change needs a restart (the running scheduler cannot switch between cron and interval mode); keeping the startup schedule",
+			"running_cron", active.cron, "running_interval", active.interval.String(),
+			"requested_cron", cron, "requested_interval", interval.String())
+		return
+	}
+	parsed, err := scheduler.ParseCron(cron)
+	if err != nil {
+		logger.Warn("run: ignoring invalid schedule.check override", "expr", cron, "err", err)
+		return
+	}
+	setCron(parsed)
+	active.cron = cron
+	logger.Info("run: scheduler cron hot-reloaded", "expr", cron)
 }
 
 // healthResolved is the effective health configuration for one scan cycle.

@@ -264,8 +264,11 @@ func TestLoad_UnknownKeyFailsWithPath(t *testing.T) {
 		{"api:\n  auth:\n    tokn: x\n", `"api.auth.tokn"`},
 		{"overrides:\n  stacks:\n    s:\n      risk_overide: review\n", `"overrides.stacks.s.risk_overide"`},
 		{"sources:\n  - name: a\n    type: compose\n    autodiscover: true\n    pths: [x]\n", `"sources[0].pths"`},
-		{"snapshots:\n  retention:\n    keep_last: 5\n", `"snapshots.retention"`},
-		{"api:\n  rate_limit_per_minute: 60\n", `"api.rate_limit_per_minute"`},
+		{"snapshots:\n  retention:\n    keep_last: 5\n", `snapshots.retention was removed: it never had an effect; delete it`},
+		{"api:\n  rate_limit_per_minute: 60\n", `api.rate_limit_per_minute was removed`},
+		{"capture:\n  require_index: true\n", `use the --require-index flag`},
+		{"capture:\n  apply: true\n", `capture.apply was removed`},
+		{"snapshots:\n  zfs:\n    datasets: [a]\n", `snapshots.zfs was removed`},
 	}
 	for _, c := range cases {
 		_, err := Load(writeTemp(t, c.yaml))

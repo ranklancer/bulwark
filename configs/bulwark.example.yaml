@@ -124,10 +124,17 @@ snapshots:
 # The values shown are the defaults. An explicit --health-timeout flag beats
 # `timeout`; the bulwark.health.timeout container label beats both for that
 # container.
+#
+# Bounds: timeout must be between 1s and 1h (a longer wait would stall the
+# sequential scan loop), and threshold * interval must be shorter than timeout
+# (otherwise every update would be rolled back). Note that Docker refreshes a
+# container's health status only once per HEALTHCHECK interval, so `threshold`
+# counts bulwark polls, not distinct health checks: with a 30s HEALTHCHECK
+# interval and a 2s poll, threshold 3 can be satisfied by one health result.
 health:
-  timeout:      60s    # give up (and roll back) after this long
+  timeout:      60s    # give up (and roll back) after this long (1s..1h)
   interval:     2s     # health poll cadence
-  threshold:    1      # consecutive healthy polls required
+  threshold:    1      # consecutive healthy polls required (>= 1)
   grace_period: 5s     # minimum wait for containers with no HEALTHCHECK
 
 # Pre / post / rollback update hooks. Container labels
@@ -149,7 +156,7 @@ hooks:
 #   bulwark.hook.pre-update: /p        pre-update hook (aborts on failure)
 #   bulwark.hook.post-update: /p       post-update hook
 #   bulwark.hook.rollback: /p          rollback hook
-#   bulwark.health.timeout: 300s       per-container health wait
+#   bulwark.health.timeout: 300s       per-container health wait (1s..1h)
 #   bulwark.snapshot.dataset: pool/x   snapshot target
 #   bulwark.snapshot.auto: "true"      infer the snapshot target from bind mounts
 

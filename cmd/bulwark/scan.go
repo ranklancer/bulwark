@@ -158,6 +158,7 @@ Flags:`)
 		return fmt.Errorf("scan: %w", cveErr)
 	}
 	scn := &scanner.Scanner{
+		Logger:       logger,
 		Docker:       dockerClient,
 		Registry:     regClient,
 		Notes:        notesFetcher,

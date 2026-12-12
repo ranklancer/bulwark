@@ -11,6 +11,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"log/slog"
 	"path"
 	"sort"
 	"strings"
@@ -57,6 +58,10 @@ type Scanner struct {
 	// vulnerabilities and attaches a *types.SecurityAssessment. Optional.
 	CVE          cve.Source
 	CVEThreshold cve.Severity // minimum closed-CVE severity counted toward urgency
+
+	// Logger receives one Warn per container per scan for unusable bulwark.*
+	// labels. Optional; defaults to slog.Default().
+	Logger *slog.Logger
 }
 
 // Result is the per-container outcome of a scan.
@@ -69,7 +74,11 @@ type Result struct {
 	RegistryDigest string // digest the registry currently advertises for the same tag
 	Assessment     *types.RiskAssessment
 	NotesSource    string // human-readable source attribution, e.g. "github.com/owner/repo"
-	Err            error  // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// LabelProblems lists bulwark.* labels on the container that cannot be
+	// honoured. The container is still scanned and notified about, but it is
+	// held: never auto-applied until the labels are fixed.
+	LabelProblems []string
+	Err           error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -136,13 +145,18 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		r.SkipReason = "bulwark.enable=false on container"
 		return r
 	}
-	// Fail closed: a bulwark.* label we cannot honour (typo, not implemented
-	// yet, or bad value) leaves the container untouched rather than being
-	// silently ignored.
+	// Fail closed on the apply side only: a bulwark.* label we cannot honour
+	// (typo, not implemented yet, or bad value) holds the container (never
+	// auto-applied, risk forced to at least REVIEW) but scanning continues so
+	// update and security notifications still fire.
+	r.LabelProblems = overrides.Problems
 	if len(overrides.Problems) > 0 {
-		r.Skipped = true
-		r.SkipReason = "unsupported bulwark label, container left untouched: " + strings.Join(overrides.Problems, "; ")
-		return r
+		lg := s.Logger
+		if lg == nil {
+			lg = slog.Default()
+		}
+		lg.Warn("scan: unusable bulwark label(s); container held from auto-apply until fixed",
+			"container", c.Name, "problems", strings.Join(overrides.Problems, "; "))
 	}
 	if reason := s.matchExclusion(c); reason != "" {
 		r.Skipped = true
@@ -239,6 +253,13 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 				assessment.Security = &sa
 			}
 		}
+	}
+	if len(overrides.Problems) > 0 {
+		if assessment.Level < types.RiskReview {
+			assessment.Level = types.RiskReview
+		}
+		assessment.Rationale = "HELD from auto-apply, fix container labels: " +
+			strings.Join(overrides.Problems, "; ") + ". (" + assessment.Rationale + ")"
 	}
 	r.Assessment = assessment
 	return r

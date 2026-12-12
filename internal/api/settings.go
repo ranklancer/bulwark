@@ -1,6 +1,7 @@
 package api
 
 import (
+	"bytes"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -9,6 +10,7 @@ import (
 
 	"gopkg.in/yaml.v3"
 
+	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/store"
 )
@@ -151,7 +153,16 @@ func (h *StateHandler) patchSettingsSection(w http.ResponseWriter, r *http.Reque
 			return
 		}
 	}
-	out, err := h.ConfigStore.PatchSection(section, raw, json.Unmarshal)
+	// Strict: unknown fields are rejected, and the merged effective config
+	// must pass the same validators as config.Load before it is persisted.
+	base := h.LoadedConfig
+	if base == nil {
+		base = config.Defaults()
+	}
+	out, err := h.ConfigStore.PatchSectionValidated(section, raw, decodeStrictJSON,
+		func(o configstore.SettingsOverride) error {
+			return base.WithUISettings(o.ToUISettings()).Validate()
+		})
 	if err != nil {
 		writeJSON(w, http.StatusBadRequest, errEnvelope(err))
 		return
@@ -199,4 +210,18 @@ func hasAnyPolicy(p *configstore.PolicyOverride) bool {
 	return p.Patch != nil || p.Minor != nil || p.Major != nil ||
 		p.Digest != nil || p.Latest != nil ||
 		p.LSIORebuild != nil || p.Prerelease != nil
+}
+
+// decodeStrictJSON is json.Unmarshal that rejects unknown fields and trailing
+// data, so a typo in a dashboard PATCH is a 400 instead of a silent no-op.
+func decodeStrictJSON(data []byte, v any) error {
+	dec := json.NewDecoder(bytes.NewReader(data))
+	dec.DisallowUnknownFields()
+	if err := dec.Decode(v); err != nil {
+		return err
+	}
+	if dec.More() {
+		return errors.New("unexpected data after JSON body")
+	}
+	return nil
 }

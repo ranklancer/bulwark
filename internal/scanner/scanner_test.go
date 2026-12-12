@@ -1,8 +1,10 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
 	"errors"
+	"log/slog"
 	"sync/atomic"
 	"testing"
 
@@ -431,8 +433,9 @@ func contains(s, sub string) bool {
 }
 
 // A bulwark.* label we cannot honour (unknown, not implemented, or a bad
-// value) must leave the container untouched instead of being ignored.
-func TestScan_UnsupportedLabel_FailsClosed(t *testing.T) {
+// value) must HOLD the container (never auto-apply) but keep scanning, so the
+// update/security notification still fires.
+func TestScan_UnsupportedLabel_HeldButStillClassified(t *testing.T) {
 	for _, labels := range []map[string]string{
 		{"bulwark.schedule": "0 3 * * 0"},
 		{"bulwark.policy.major": "safe"},
@@ -449,10 +452,22 @@ func TestScan_UnsupportedLabel_FailsClosed(t *testing.T) {
 			},
 		}
 		fr := &fakeRegistry{digests: map[string]string{"ghcr.io/owner/app:1.2.3": "sha256:new"}}
-		results, _ := newScanner(t, fd, fr, nil).Scan(context.Background(), false)
+		var logs bytes.Buffer
+		s := newScanner(t, fd, fr, nil)
+		s.Logger = slog.New(slog.NewTextHandler(&logs, nil))
+		results, _ := s.Scan(context.Background(), false)
 		r := results[0]
-		if !r.Skipped || r.Assessment != nil || !contains(r.SkipReason, "bulwark.") {
-			t.Errorf("labels %v: want skipped fail-closed with reason naming the label, got skipped=%v reason=%q", labels, r.Skipped, r.SkipReason)
+		if r.Skipped || r.Assessment == nil || !r.HasUpdate() {
+			t.Fatalf("labels %v: want classified with update, got skipped=%v assessment=%v", labels, r.Skipped, r.Assessment)
+		}
+		if len(r.LabelProblems) == 0 || r.Assessment.Level < types.RiskReview {
+			t.Errorf("labels %v: want problems recorded and level>=REVIEW, got %v / %v", labels, r.LabelProblems, r.Assessment.Level)
+		}
+		if !contains(r.Assessment.Rationale, "HELD") || !contains(r.Assessment.Rationale, "bulwark.") {
+			t.Errorf("labels %v: rationale does not surface the problem: %q", labels, r.Assessment.Rationale)
+		}
+		if !contains(logs.String(), "level=WARN") || !contains(logs.String(), "container=app") {
+			t.Errorf("labels %v: no per-container warning logged: %q", labels, logs.String())
 		}
 	}
 }

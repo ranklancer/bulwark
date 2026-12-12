@@ -6,6 +6,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -25,6 +26,8 @@ import (
 //	bulwark.health.timeout    updater (per-container health wait)
 //	bulwark.snapshot.dataset  apply pipeline (configstore.ComputeEffectiveSnapshot)
 //	bulwark.snapshot.auto     apply pipeline
+//	bulwark.verify.break-glass          verify gate (internal/verify/breakglass.go)
+//	bulwark.verify.break-glass-expires  verify gate
 const labelPrefix = "bulwark."
 
 // LabelOverrides is the parsed view of a container's bulwark.* labels.
@@ -45,7 +48,7 @@ type LabelOverrides struct {
 
 	// HealthTimeout is the parsed value of "bulwark.health.timeout" (e.g.
 	// "300s"), or 0 when the label is absent. An unparseable or non-positive
-	// value is reported in Problems.
+	// value, or one outside 1s..1h, is reported in Problems.
 	HealthTimeout time.Duration
 
 	// SnapshotDataset is the value of "bulwark.snapshot.dataset".
@@ -101,11 +104,15 @@ func ParseLabels(labels map[string]string) LabelOverrides {
 			out.RollbackHook = v
 		case "health.timeout":
 			d, err := time.ParseDuration(strings.TrimSpace(v))
-			if err != nil || d <= 0 {
-				out.problem("%s=%q is not a positive duration (e.g. 300s)", k, v)
+			if err != nil || d < config.MinHealthTimeout || d > config.MaxHealthTimeout {
+				out.problem("%s=%q is not a duration between %s and %s (e.g. 300s)", k, v, config.MinHealthTimeout, config.MaxHealthTimeout)
 				break
 			}
 			out.HealthTimeout = d
+		case "verify.break-glass", "verify.break-glass-expires":
+			// Consumed by the verify gate (internal/verify/breakglass.go),
+			// which reads the raw labels; validity is checked there
+			// (fail-closed). Accepted here so the container is not skipped.
 		case "snapshot.dataset":
 			out.SnapshotDataset = v
 		case "snapshot.auto":

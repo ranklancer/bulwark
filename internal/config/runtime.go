@@ -58,6 +58,20 @@ type HealthSettings struct {
 	GracePeriod time.Duration
 }
 
+// Bounds for the post-update health wait. The scan loop is sequential, so one
+// container's wait must not be able to stall it for hours.
+const (
+	MinHealthTimeout = time.Second
+	MaxHealthTimeout = time.Hour
+)
+
+// Built-in health defaults used by validation when a value is unset (these
+// equal the updater's own defaults and Defaults()).
+const (
+	defaultHealthTimeout  = 60 * time.Second
+	defaultHealthInterval = 2 * time.Second
+)
+
 func parsePositiveDuration(key, v string) (time.Duration, error) {
 	v = strings.TrimSpace(v)
 	if v == "" {
@@ -81,6 +95,9 @@ func (c *Config) HealthSettings() (HealthSettings, error) {
 	if hs.Timeout, err = parsePositiveDuration("health.timeout", c.Health.Timeout); err != nil {
 		return hs, err
 	}
+	if hs.Timeout != 0 && (hs.Timeout < MinHealthTimeout || hs.Timeout > MaxHealthTimeout) {
+		return hs, fmt.Errorf("health.timeout %q must be between %s and %s", c.Health.Timeout, MinHealthTimeout, MaxHealthTimeout)
+	}
 	if hs.Interval, err = parsePositiveDuration("health.interval", c.Health.Interval); err != nil {
 		return hs, err
 	}
@@ -95,8 +112,27 @@ func (c *Config) HealthSettings() (HealthSettings, error) {
 }
 
 func (c *Config) validateHealth() error {
-	_, err := c.HealthSettings()
-	return err
+	hs, err := c.HealthSettings()
+	if err != nil {
+		return err
+	}
+	// threshold consecutive healthy polls take about threshold*interval; if
+	// that cannot fit inside the timeout every update would be rolled back.
+	timeout, interval, threshold := hs.Timeout, hs.Interval, hs.Threshold
+	if timeout == 0 {
+		timeout = defaultHealthTimeout
+	}
+	if interval == 0 {
+		interval = defaultHealthInterval
+	}
+	if threshold == 0 {
+		threshold = 1
+	}
+	if time.Duration(threshold)*interval >= timeout {
+		return fmt.Errorf("health.threshold (%d) * health.interval (%s) = %s must be shorter than health.timeout (%s), otherwise every update would be rolled back",
+			threshold, interval, time.Duration(threshold)*interval, timeout)
+	}
+	return nil
 }
 
 // Logging levels and formats accepted by logging.level / logging.format.

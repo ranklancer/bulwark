@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
 	"time"
 
@@ -168,23 +169,45 @@ func writeCfg(t *testing.T, body string) string {
 }
 
 func TestRun_StartupFailsOnUnknownOrUnimplementedKeys(t *testing.T) {
-	cases := map[string]string{
-		"unknown key":             "docker:\n  hots: x\n",
-		"not implemented key":     "notifications:\n  shoutrrr:\n    enabled: true\n    urls: [\"x://y\"]\n",
-		"overrides.containers":    "overrides:\n  containers:\n    web:\n      risk_override: breaking\n",
-		"invalid logging level":   "logging:\n  level: loud\n",
-		"cron and interval both":  "schedule:\n  check: '0 3 * * *'\n  scan_interval: 1h\n",
-		"invalid health duration": "health:\n  timeout: soon\n",
+	cases := map[string]struct{ body, want string }{
+		"unknown key":             {"docker:\n  hots: x\n", "docker.hots"},
+		"not implemented key":     {"notifications:\n  shoutrrr:\n    enabled: true\n    urls: [\"x://y\"]\n", "notifications.shoutrrr"},
+		"overrides.containers":    {"overrides:\n  containers:\n    web:\n      risk_override: breaking\n", "overrides.containers"},
+		"invalid logging level":   {"logging:\n  level: loud\n", "logging.level"},
+		"cron and interval both":  {"schedule:\n  check: '0 3 * * *'\n  scan_interval: 1h\n", "schedule.check"},
+		"invalid health duration": {"health:\n  timeout: soon\n", "health.timeout"},
+		"removed key":             {"snapshots:\n  retention:\n    keep_last: 5\n", "snapshots.retention was removed"},
 	}
-	for name, body := range cases {
+	for name, c := range cases {
 		var out, errb bytes.Buffer
 		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
-		err := cmdRunWith([]string{"--config", writeCfg(t, body), "--no-docker", "--listen", "127.0.0.1:0"}, &out, &errb, runDeps{Ctx: ctx})
+		err := cmdRunWith([]string{"--config", writeCfg(t, c.body), "--no-docker", "--listen", "127.0.0.1:0"}, &out, &errb, runDeps{Ctx: ctx})
 		cancel()
 		if err == nil {
 			t.Errorf("%s: run must fail at startup", name)
+		} else if !strings.Contains(err.Error(), c.want) {
+			t.Errorf("%s: error %q does not name %q", name, err, c.want)
 		}
 	}
+}
+
+// syncBuf is a goroutine-safe log sink for tests that read logs while the
+// daemon is still running.
+type syncBuf struct {
+	mu sync.Mutex
+	b  bytes.Buffer
+}
+
+func (s *syncBuf) Write(p []byte) (int, error) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.Write(p)
+}
+
+func (s *syncBuf) String() string {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	return s.b.String()
 }
 
 // api.enabled=false: the daemon runs without serving the HTTP API; serve
@@ -193,11 +216,22 @@ func TestRun_APIDisabledServesNothing(t *testing.T) {
 	addr := freePort(t)
 	ctx, cancel := context.WithCancel(context.Background())
 	done := make(chan error, 1)
-	var out, errb bytes.Buffer
+	var out bytes.Buffer
+	errb := &syncBuf{}
 	go func() {
-		done <- cmdRunWith([]string{"--config", writeCfg(t, "api:\n  enabled: false\n"), "--no-docker", "--listen", addr}, &out, &errb, runDeps{Ctx: ctx})
+		done <- cmdRunWith([]string{"--config", writeCfg(t, "api:\n  enabled: false\n"), "--no-docker", "--listen", addr}, &out, errb, runDeps{Ctx: ctx})
 	}()
-	time.Sleep(300 * time.Millisecond)
+	// Wait for the daemon's own readiness signal (it logs the api.enabled
+	// notice at the point where it would otherwise start serving), so the
+	// no-listener assertion below can actually fail.
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(errb.String(), "api.enabled=false") {
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatalf("daemon never reached the serve point; log: %s", errb.String())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
 	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
 		_ = conn.Close()
 		t.Error("api.enabled=false but the listen address accepted a connection")
