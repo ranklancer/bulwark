@@ -3,12 +3,14 @@ package notifier
 import (
 	"context"
 	"errors"
+	"fmt"
 	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
 	"time"
 
+	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -244,6 +246,18 @@ func TestFailureReason_MasksSecretForms(t *testing.T) {
 		{"x-api-key", "x-api-key: SECRETVAL7", []string{"SECRETVAL7"}},
 		{"amz signature", "X-Amz-Signature=SECRETVAL8", []string{"SECRETVAL8"}},
 		{"userinfo with at", "GET https://user:p" + "@ss" + "@registry.example.com/v2/ failed", []string{"p" + "@ss", "ss" + "@", "user:"}},
+		{"token scheme", "Authorization: Token SECRETVAL10", []string{"SECRETVAL10"}},
+		{"proxy digest", `Proxy-Authorization: Digest username="u", response="SECRETVAL11"`, []string{"SECRETVAL11"}},
+		{"single quoted", "token='SECRETVAL12' failed", []string{"SECRETVAL12"}},
+		{"cookie", "Cookie: session=SECRETVAL13; other=SECRETVAL13b", []string{"SECRETVAL13", "SECRETVAL13b"}},
+		{"set-cookie", "Set-Cookie: sid=SECRETVAL14; Path=/", []string{"SECRETVAL14"}},
+		{"x-registry-auth", "X-Registry-Auth: SECRETVAL14b", []string{"SECRETVAL14b"}},
+		{"docker -p", "docker login -u u -p SECRETVAL15 registry.example.com", []string{"SECRETVAL15"}},
+		{"--password", "docker login --password SECRETVAL16", []string{"SECRETVAL16"}},
+		{"password space", "login failed password SECRETVAL17", []string{"SECRETVAL17"}},
+		{"refresh_token", "refresh_token=SECRETVAL18", []string{"SECRETVAL18"}},
+		{"api_key", "api_key=" + "SECRETVAL19 apikey=" + "SECRETVAL20", []string{"SECRETVAL19", "SECRETVAL20"}},
+		{"env token", "GITHUB_TOKEN=SECRETVAL21", []string{"SECRETVAL21"}},
 		{"query token", "GET https://registry.example.com/v2/?token=SECRETVAL9&foo=bar", []string{"SECRETVAL9"}},
 	}
 	for _, c := range cases {
@@ -257,7 +271,15 @@ func TestFailureReason_MasksSecretForms(t *testing.T) {
 	if got := FailureReason(errors.New("GET https://registry.example.com/v2/?token=ZZ&foo=bar")); !strings.Contains(got, "foo=bar") || !strings.Contains(got, "registry.example.com") {
 		t.Errorf("non-secret query text lost: %q", got)
 	}
-	for _, keep := range []string{"pull registry.example.com/app:1.2 failed", "context deadline exceeded"} {
+	for _, keep := range []string{"pull registry.example.com/app:1.2 failed", "context deadline exceeded",
+		"unauthorized: authentication required",
+		"unauthorized: incorrect username or password",
+		"failed to authorize: failed to fetch oauth token: unexpected status: 401 Unauthorized",
+		"health check failed: monkey: exit 1",
+		"verify: key: /etc/bulwark/cosign.pub not found",
+		"tests passed: 3",
+		"denied: requested access to the resource is denied",
+		"manifest unknown"} {
 		if got := FailureReason(errors.New(keep)); got != keep {
 			t.Errorf("benign text altered: %q -> %q", keep, got)
 		}
@@ -279,11 +301,27 @@ func TestFailureStyling_AllChannels(t *testing.T) {
 		if embedFor(e)["color"] != colorBreaking {
 			t.Errorf("discord colour for %v", e.Action)
 		}
-		if colorForRisk(e.alertRisk(), e.Action) != "#c0392b" {
-			t.Errorf("smtp colour for %v", e.Action)
+		if got := fmt.Sprint(teamsAttachment(e)); !strings.Contains(got, "attention") || strings.Contains(got, "good") {
+			t.Errorf("teams attachment styling for %v: %s", e.Action, got)
 		}
-		if teamsColor(e.alertRisk()) != "attention" {
-			t.Errorf("teams colour for %v", e.Action)
+		cap := &capturedMail{}
+		sn, err := NewSMTP(config.SMTPConfig{Host: "smtp.example.com", Port: 587, From: "b@example.com", To: []string{"a@example.com"}}, types.RiskSafe, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		sn.Send = captureSend(cap)
+		if err := sn.Notify(context.Background(), []Event{e}); err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(cap.Message, "#c0392b") {
+			t.Errorf("smtp message for %v lacks alert colour", e.Action)
+		}
+		sl, err := NewSlack("https://hooks.example.com/x", "", types.RiskSafe, "")
+		if err != nil {
+			t.Fatal(err)
+		}
+		if got := fmt.Sprint(sl.payload([]Event{e})); strings.Contains(got, "SAFE") || !strings.Contains(got, "BREAKING") {
+			t.Errorf("slack badge for %v: %s", e.Action, got)
 		}
 	}
 	ok := Event{Risk: types.RiskSafe, Action: types.ActionAutoUpdated}

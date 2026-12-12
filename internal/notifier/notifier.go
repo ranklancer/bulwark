@@ -229,8 +229,11 @@ func titleFor(e Event) string {
 // IsFailure reports whether e is a failure-class event: an update that was
 // rolled back, an apply that failed without rolling back, or an update held
 // by the deploy-time verify/trust gate. These are alarms and must always
-// reach every channel: they bypass min_level, dedup, the approval filter
-// and the digest buffer. This is the single predicate for that policy.
+// reach every channel: they bypass min_level, the approval filter and the
+// digest buffer. Rollbacks and failed applies also bypass dedup; trust-gate
+// blocks are instead deduped once per TTL under their own key (so a held
+// update alarms once, not on every scan). This is the single predicate for
+// that policy.
 //
 // ActionBlocked also appears for BREAKING-risk scan events (a classification,
 // not a failure; BREAKING already passes every min_level and is deduped like
@@ -253,10 +256,15 @@ func FailureReason(err error) string {
 	if err == nil {
 		return ""
 	}
-	s := strings.Join(strings.Fields(err.Error()), " ")
+	// Header lines are masked to end of line before whitespace is collapsed.
+	s := secretHeaderRe.ReplaceAllString(err.Error(), "${1}: ***")
+	s = strings.Join(strings.Fields(s), " ")
 	s = urlUserinfoRe.ReplaceAllString(s, "${1}***@")
 	s = authSchemeRe.ReplaceAllString(s, "${1} ***")
 	s = secretPairRe.ReplaceAllString(s, "${1}***")
+	s = bareTokenRe.ReplaceAllString(s, "${1}***")
+	s = bareTokenColonRe.ReplaceAllString(s, "${1}***")
+	s = secretFlagRe.ReplaceAllString(s, "${1}${2} ***")
 	const maxLen = 300
 	if len(s) > maxLen {
 		s = s[:maxLen] + "..."
@@ -278,10 +286,21 @@ var (
 	// a password containing "@" does not leak its tail.
 	urlUserinfoRe = regexp.MustCompile(`(://)[^/\s]*@`)
 	authSchemeRe  = regexp.MustCompile(`(?i)\b(bearer|basic)\s+[^\s"',&]+`)
-	// A secret-bearing key (name contains token/secret/password/key/...)
-	// followed by ":" or "=", optionally quoted; the value runs to the next
-	// whitespace, quote, "&" or ",".
-	secretPairRe = regexp.MustCompile(`(?i)([\w-]*(?:token|secret|pass(?:word|wd)?|key|signature|credential|auth)[\w-]*"?\s*[:=]\s*"?)[^\s"',&]+`)
+	// Credential-bearing headers: everything to end of line is masked,
+	// since values may contain spaces, commas and quotes (Digest, cookies).
+	secretHeaderRe = regexp.MustCompile(`(?im)\b(proxy-authorization|authorization|set-cookie|cookie|x-registry-auth)[ \t]*:.*$`)
+	// An explicitly named secret key (or an env-style *_TOKEN name) followed
+	// by ":" or "=", optionally quoted with " or '; the value runs to the
+	// next whitespace, quote, "&" or ",". Bare "auth", "key" and "pass" are
+	// deliberately absent: they over-mask diagnostics.
+	secretPairRe = regexp.MustCompile(`(?i)([\w-]*(?:secret|password|passwd|pwd|api[_-]?key|access[_-]?key|private[_-]?key|signature|credentials?|[_-]token)[\w-]*["']?\s*[:=]\s*["']?)[^\s"',&]+`)
+	// A bare "token" key: "=" always; ":" only when the value is attached,
+	// quoted, or (below) token-like, so "oauth token: unexpected status"
+	// survives.
+	bareTokenRe      = regexp.MustCompile(`(?i)(\btoken["']?\s*=\s*["']?|\btoken["']?:\s*["']|\btoken["']?:)[^\s"',&]+`)
+	bareTokenColonRe = regexp.MustCompile(`(?i)(\btoken["']?:\s+)(?:[\w.~+/=-]*\d[\w.~+/=-]*|[\w.~+/=-]{16,})`)
+	// "docker login -p X", "--password X", "password X".
+	secretFlagRe = regexp.MustCompile(`(?i)(^|\s)(-p|--password|--passwd|password)\s+[^\s"',&]+`)
 )
 
 // SecurityLine returns a one-line security-urgency summary for rendering,
