@@ -347,6 +347,9 @@ func (c *Config) VerifyWarnings() []string {
 	if c.signatureMode() == verify.ModeBlock && !c.signatureAnchored() {
 		w = append(w, "verify.signature: mode=block with no identities or key trusts no publisher; every update stays REVIEW until a human approves (pins) its digest")
 	}
+	if vm, _ := c.vulnAxis(); vm != verify.ModeBlock {
+		w = append(w, "verify.vuln: no blocking vulnerability scan (set verify.vuln.block_threshold and security.cve_source); an approved (pinned) update is applied on the strength of the human review alone")
+	}
 	if c.provenanceMode() == verify.ModeBlock && strings.TrimSpace(c.Verify.Provenance.BuilderID) == "" {
 		w = append(w, "verify.provenance: mode=block with an empty builder_id cannot pass and was degraded to warn; populate builder_id to enforce (an internal note)")
 	}
@@ -378,35 +381,38 @@ func (c *Config) ApplyVerifyDefaults(apply bool) (warning string, err error) {
 	return "", nil
 }
 
-// markVerifyEnabledWritten records whether the parsed YAML document wrote
-// verify.enabled. A merge key that hides the write is read as unset, which
-// only ever turns verification ON (the fail-closed direction).
+// markVerifyEnabledWritten records whether the parsed YAML document wrote an
+// explicit boolean `verify.enabled: false` (or true). Only a real boolean
+// counts: a blank value, `null`, or an env token that expanded to nothing is
+// read as unset, which turns verification ON under --apply (fail closed). A
+// merge key that hides the write is read as unset too, for the same reason.
 func (c *Config) markVerifyEnabledWritten(doc *yaml.Node) {
-	c.Verify.enabledWritten = mappingHasPath(doc, "verify", "enabled")
+	n := mappingValue(doc, "verify", "enabled")
+	c.Verify.enabledWritten = n != nil && n.Kind == yaml.ScalarNode && n.ShortTag() == "!!bool"
 }
 
-// mappingHasPath reports whether the YAML tree has the nested mapping keys in
-// path, e.g. ("verify", "enabled").
-func mappingHasPath(n *yaml.Node, path ...string) bool {
+// mappingValue returns the YAML node at the nested mapping keys in path, e.g.
+// ("verify", "enabled"), or nil when any key is missing.
+func mappingValue(n *yaml.Node, path ...string) *yaml.Node {
 	if n == nil {
-		return false
+		return nil
 	}
 	if n.Kind == yaml.DocumentNode {
 		if len(n.Content) == 0 {
-			return false
+			return nil
 		}
-		return mappingHasPath(n.Content[0], path...)
+		return mappingValue(n.Content[0], path...)
 	}
 	if len(path) == 0 {
-		return true
+		return n
 	}
 	if n.Kind != yaml.MappingNode {
-		return false
+		return nil
 	}
 	for i := 0; i+1 < len(n.Content); i += 2 {
 		if n.Content[i].Value == path[0] {
-			return mappingHasPath(n.Content[i+1], path[1:]...)
+			return mappingValue(n.Content[i+1], path[1:]...)
 		}
 	}
-	return false
+	return nil
 }

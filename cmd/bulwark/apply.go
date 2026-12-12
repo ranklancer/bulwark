@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"log/slog"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/api"
@@ -247,7 +248,9 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 				RolledBack:     res.RolledBack,
 				Detail:         ev.Detail,
 			}); err != nil {
-				logger.Error("apply: could not record the failed update; it may be retried next cycle", "container", r.Container.Name, "err", err)
+				// Keep it in memory so this process still does not retry it.
+				unrecordedFailures.add(store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest}, time.Now().UTC(), res.RolledBack)
+				logger.Error("apply: could not record the failed update; held in memory until restart", "container", r.Container.Name, "err", err)
 			}
 		}
 		bus.Publish(api.Event{
@@ -343,6 +346,7 @@ const (
 //   - Unusable bulwark.* labels, no registry digest, BREAKING (or unknown)
 //     level, or no store (nothing could be pinned or remembered): hold.
 //   - Failure or approval state that cannot be read: hold (fail closed).
+//   - A human rejected the digest: hold (even a signed SAFE update).
 //   - The digest failed before: hold, unless approved again after the failure.
 //   - Approved (SAFE or REVIEW): pinned.
 //   - SAFE, unapproved, and the gate can verify signatures in block mode
@@ -366,13 +370,20 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 	if st == nil {
 		return tierHold, "no data store: approvals (pins) and failed updates cannot be recorded"
 	}
-	failed, err := st.LookupFailedApply(store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest})
+	key := store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest}
+	failed, err := st.LookupFailedApply(key)
 	if err != nil {
 		return tierHold, "failed-update memory unreadable: " + err.Error()
+	}
+	if failed == nil {
+		failed = unrecordedFailures.lookup(key)
 	}
 	dec, err := latestDecision(r, st)
 	if err != nil {
 		return tierHold, "approval state unreadable: " + err.Error()
+	}
+	if dec != nil && dec.Decision == store.DecisionRejected {
+		return tierHold, "rejected by a human" // a veto holds even a signed SAFE update
 	}
 	approved := dec != nil && dec.Decision == store.DecisionApproved
 	if failed != nil {
@@ -395,6 +406,31 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 		return tierHold, "SAFE but not pinned, and no trusted signature can be verified (verify off, or no signature identity or key in block mode); approve it to apply"
 	}
 	return tierHold, "" // REVIEW awaiting approval: the ordinary queue
+}
+
+// unrecordedFailures backstops the failed-apply memory for the life of the
+// process: a failure whose record could not be written (disk full, read-only
+// data dir) is still not retried until a human approves the digest again.
+var unrecordedFailures = &failureBackstop{m: map[store.FailedApplyKey]store.FailedApplyRecord{}}
+
+type failureBackstop struct {
+	mu sync.Mutex
+	m  map[store.FailedApplyKey]store.FailedApplyRecord
+}
+
+func (b *failureBackstop) add(k store.FailedApplyKey, at time.Time, rolledBack bool) {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	b.m[k] = store.FailedApplyRecord{FailedApplyKey: k, FailedAt: at, RolledBack: rolledBack}
+}
+
+func (b *failureBackstop) lookup(k store.FailedApplyKey) *store.FailedApplyRecord {
+	b.mu.Lock()
+	defer b.mu.Unlock()
+	if rec, ok := b.m[k]; ok {
+		return &rec
+	}
+	return nil
 }
 
 // latestDecision returns the most recent approval decision for r's container

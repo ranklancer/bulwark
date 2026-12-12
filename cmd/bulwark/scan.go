@@ -404,6 +404,16 @@ func filterByApproval(st *store.Store, events []notifier.Event, applied map[stri
 			kept = append(kept, e)
 			continue
 		}
+		// An approval older than a failure of the same digest no longer
+		// covers it: the update is held until approved again, so keep
+		// reminding (dedup TTL still applies) instead of going silent.
+		if rec.Decision == store.DecisionApproved {
+			failed, ferr := st.LookupFailedApply(store.FailedApplyKey{ContainerName: e.Container, RegistryDigest: e.RegistryDigest})
+			if ferr != nil || (failed != nil && !rec.DecidedAt.After(failed.FailedAt)) {
+				kept = append(kept, e)
+				continue
+			}
+		}
 		// User has already decided about this exact (container, digest).
 		// No notification needed regardless of TTL.
 		decided++
@@ -791,6 +801,9 @@ func attachVerifyGate(upd *updater.Updater, loaded *config.Config, logger *slog.
 	}
 	if warning != "" {
 		logger.Warn("scan: !!! " + warning)
+	}
+	for _, adv := range cfg.VerifyWarnings() {
+		logger.Warn("scan: verify config advisory", "detail", adv)
 	}
 	if !cfg.Verify.Enabled {
 		return nil, nil

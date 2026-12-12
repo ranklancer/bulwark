@@ -306,3 +306,45 @@ func TestU10e_ApprovalDoesNotSilenceApplyOutcome(t *testing.T) {
 		t.Fatalf("with no apply attempt an approval still silences, kept=%v silenced=%d", kept, silenced)
 	}
 }
+
+// A human reject holds even a signed SAFE update.
+func TestU10e_RejectHoldsSignedSafe(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	if err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: "sonarr", RegistryDigest: u10eDigest}, Decision: store.DecisionRejected}); err != nil {
+		t.Fatal(err)
+	}
+	if tier, why := applyEligibility(u10eResult(types.RiskSafe), st, signingGate(true)); tier != tierHold || !strings.Contains(why, "rejected") {
+		t.Fatalf("a rejected digest must hold, got %v %q", tier, why)
+	}
+}
+
+// A failure whose record cannot be written is still not retried by this
+// process (in-memory backstop), until a human approves it again.
+func TestU10e_UnrecordedFailureBackstop(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	digest := "sha256:" + strings.Repeat("d", 64)
+	approveAt(t, st, "lidarr", digest, time.Now().UTC().Add(-time.Hour))
+	r := u10eResult(types.RiskSafe)
+	r.Container.Name, r.RegistryDigest = "lidarr", digest
+	unrecordedFailures.add(store.FailedApplyKey{ContainerName: "lidarr", RegistryDigest: digest}, time.Now().UTC(), true)
+	if tier, why := applyEligibility(r, st, nil); tier != tierHold || !strings.Contains(why, "rolled back") {
+		t.Fatalf("an unrecorded failure must still hold in this process, got %v %q", tier, why)
+	}
+	approveAt(t, st, "lidarr", digest, time.Now().UTC().Add(time.Second))
+	if tier, _ := applyEligibility(r, st, nil); tier != tierPinned {
+		t.Fatal("re-approval after the failure must release it")
+	}
+}
+
+// An approval older than the failure no longer silences the notification.
+func TestU10e_HeldAfterFailureKeepsNotifying(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC().Add(-time.Hour))
+	if err := st.RecordFailedApply(store.FailedApplyRecord{FailedApplyKey: store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest}}); err != nil {
+		t.Fatal(err)
+	}
+	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionNeedsReview}}
+	if kept, _ := filterByApproval(st, ev, nil, quietLogger()); len(kept) != 1 {
+		t.Fatal("a digest held after failure must keep notifying until re-approved")
+	}
+}

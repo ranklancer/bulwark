@@ -78,9 +78,19 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    `warn` (the pin stands in for the publisher's signature, and a missing
    signature is still reported as would-block); the vulnerability and
    provenance axes enforce as configured.
-4. That digest has not failed or rolled back before, or a human approved it
+4. No human rejected the digest.
+5. That digest has not failed or rolled back before, or a human approved it
    again after the failure. Failures are remembered in
-   `<data-dir>/failed-applies.json`; an unreadable file holds every update.
+   `<data-dir>/failed-applies.json` (keyed by container name and digest); an
+   unreadable file holds every update, and a failure that cannot be written is
+   held in memory until restart. Any failure counts, including a pull or
+   pre-update hook failure that never touched the container, so a transient
+   registry error also needs a re-approval. Until re-approved, the update keeps
+   notifying as "needs review".
+
+With no blocking vulnerability axis configured (`verify.vuln.block_threshold`
+plus `security.cve_source`), a pinned update is applied on the strength of the
+human review alone; the daemon logs a startup advisory saying so.
 
 Everything else stays REVIEW and is reported as "needs review". `--apply`
 without a data dir applies nothing, because nothing can be pinned or
@@ -211,8 +221,8 @@ Every verdict is surfaced through existing channels:
 An **unset** `verify.signature.mode` resolves to **`block`** (maintainer
 decision C, which replaced the earlier warn-first default). With no
 `identities[]` and no `key`, block trusts no publisher: nothing auto-applies
-until a human pins it, and each pinned apply records whether the image was
-signed (`apply.would_block` with `signature_untrusted` when it was not).
+until a human pins it. No signature is checked in that state, so each pinned
+apply is audited as `apply.would_block` with `verifier_unavailable`.
 
 `warn` is still available as an explicit observe-only setting, but under
 decision C it never lets an unpinned update through: only a verified signature
@@ -220,9 +230,11 @@ in `block` mode does.
 
 Recommended rollout:
 
-1. **Start pinned-only.** Run `--apply` with the default verify block. Approve
-   updates as they arrive; review the `apply.would_block` telemetry to see
-   which publishers sign and with which SAN/OIDC issuer.
+1. **Start pinned-only.** Run `--apply` with the default verify block and,
+   ideally, a blocking vulnerability axis. Approve updates as they arrive.
+   To learn which publishers sign (and their SAN/OIDC issuer), run
+   `cosign verify` by hand or set `signature.mode: warn` with candidate
+   identities and a pinned cosign, then read the `apply.would_block` telemetry.
 2. **Populate `identities[]`.** Add the intended signers (and/or a `key`) and
    pin cosign (`version` + `digest`). Signers are only ever *suggested* from
    telemetry; Bulwark never auto-writes them into the trusted set.

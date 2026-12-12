@@ -63,8 +63,8 @@ func TestValidateVerify_BlockWithoutAnchorTrustsNoOne(t *testing.T) {
 		t.Fatalf("no anchor => no signature verifier, got %v, %v", sv, err)
 	}
 	w := c.VerifyWarnings()
-	if len(w) != 1 || !strings.Contains(w[0], "trusts no publisher") {
-		t.Fatalf("expected the trusts-no-publisher advisory, got %v", w)
+	if len(w) != 2 || !strings.Contains(w[0], "trusts no publisher") || !strings.Contains(w[1], "human review alone") {
+		t.Fatalf("expected the trusts-no-publisher and no-scan advisories, got %v", w)
 	}
 }
 

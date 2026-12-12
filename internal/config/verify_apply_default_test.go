@@ -22,6 +22,20 @@ func loadYAML(t *testing.T, y string) *Config {
 	return c
 }
 
+// loadYAMLMaybe is loadYAML that tolerates a config Load rejects (nil).
+func loadYAMLMaybe(t *testing.T, y string) *Config {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(y), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := Load(p)
+	if err != nil {
+		return nil
+	}
+	return c
+}
+
 // H9: with --apply, an unset verify.enabled turns the gate on with the
 // signature axis in block mode.
 func TestApplyVerifyDefaults_UnsetTurnsOnWithApply(t *testing.T) {
@@ -88,8 +102,13 @@ func TestMappingHasPath(t *testing.T) {
 	if loadYAML(t, "verify:\n").Verify.enabledWritten {
 		t.Fatal("a null verify block is unset")
 	}
-	if mappingHasPath(nil, "verify") {
+	if mappingValue(nil, "verify") != nil {
 		t.Fatal("nil node")
+	}
+	for _, y := range []string{"verify:\n  enabled:\n", "verify:\n  enabled: null\n", "verify:\n  enabled: ${BULWARK_TEST_UNSET_VAR_U10E}\n"} {
+		if c := loadYAMLMaybe(t, y); c != nil && c.Verify.enabledWritten {
+			t.Fatalf("a non-boolean enabled value must read as unset (verify on): %q", y)
+		}
 	}
 }
 
