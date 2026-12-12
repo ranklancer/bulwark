@@ -25,6 +25,7 @@ type applyOutcome struct {
 	StackPeer    string // when StackSkipped, the peer container whose failure triggered the skip
 	Blocked      bool   // held by the deploy-time trust gate (verdict=block)
 	BreakGlass   bool   // trust gate failed but an audited break-glass override applied
+	HoldReason   string // when Blocked by something other than the trust gate (e.g. a snapshot hold): why, and how to unblock
 	Err          error
 	NewImage     string
 	OldImage     string
@@ -359,7 +360,11 @@ func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcom
 		switch {
 		case oc.Blocked:
 			events[i].Action = types.ActionBlocked
-			events[i].Rationale = withFailureReason("Held by the deploy-time trust gate; the update was NOT applied.", e.Rationale)
+			held := "Held by the deploy-time trust gate; the update was NOT applied."
+			if oc.HoldReason != "" {
+				held = "Held: " + oc.HoldReason + ". The update was NOT applied."
+			}
+			events[i].Rationale = withFailureReason(held, e.Rationale)
 		case oc.StackSkipped:
 			events[i].Action = types.ActionStackSkipped
 		case oc.RolledBack:

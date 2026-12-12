@@ -179,3 +179,20 @@ func TestFilterByDedup_TrustGateBlock(t *testing.T) {
 		t.Fatal("rollback must never be suppressed")
 	}
 }
+
+// A hold other than the trust gate (U10f's snapshot hold) must say why and
+// how to unblock, not claim the trust gate held it, and must still be an
+// alarm that reaches every channel.
+func TestAdjustEventActions_SnapshotHoldHasOwnReason(t *testing.T) {
+	events := []notifier.Event{{Container: "db", Risk: types.RiskSafe, Action: types.ActionNeedsReview}}
+	adjustEventActions(events, map[string]applyOutcome{
+		"db": {Blocked: true, HoldReason: "snapshot hold: no snapshot backend is active; set bulwark.snapshot.dataset"},
+	})
+	e := events[0]
+	if e.Action != types.ActionBlocked || !e.IsFailure() {
+		t.Fatalf("snapshot hold must be a failure-class block: action=%v", e.Action)
+	}
+	if strings.Contains(e.Rationale, "trust gate") || !strings.Contains(e.Rationale, "no snapshot backend is active") || !strings.Contains(e.Rationale, "NOT applied") {
+		t.Errorf("snapshot hold rationale: %q", e.Rationale)
+	}
+}

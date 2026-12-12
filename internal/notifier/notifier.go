@@ -208,7 +208,7 @@ func titleFor(e Event) string {
 		if e.Risk == types.RiskBreaking {
 			prefix = "BREAKING update blocked"
 		} else {
-			prefix = "Update blocked by trust gate"
+			prefix = "Update held, not applied"
 		}
 	case types.ActionFailed:
 		prefix = "Update FAILED"

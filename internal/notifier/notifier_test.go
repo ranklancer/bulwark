@@ -207,8 +207,8 @@ func TestTitleFor_TrustGateBlockNotCalledBreaking(t *testing.T) {
 	if strings.Contains(got, "BREAKING") {
 		t.Errorf("trust-gate block title %q must not say BREAKING", got)
 	}
-	if !strings.Contains(got, "blocked") {
-		t.Errorf("title %q should say blocked", got)
+	if !strings.Contains(got, "held, not applied") {
+		t.Errorf("title %q should say the update was held and not applied", got)
 	}
 	if f := titleFor(Event{Container: "web", Risk: types.RiskSafe, Action: types.ActionFailed}); !strings.Contains(f, "FAILED") {
 		t.Errorf("failed title %q", f)
