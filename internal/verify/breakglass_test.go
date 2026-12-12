@@ -1,8 +1,12 @@
 package verify
 
 import (
+	"context"
+	"strings"
 	"testing"
 	"time"
+
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 func TestParseBreakGlass(t *testing.T) {
@@ -38,5 +42,24 @@ func TestParseBreakGlass(t *testing.T) {
 				t.Fatalf("noExpiry=%v want %v", bg.NoExpiry, tc.wantNoE)
 			}
 		})
+	}
+}
+
+// U10c: "must expire" is not satisfied nominally by a far-future date.
+func TestParseBreakGlass_ExpiryBeyondWindowRefused(t *testing.T) {
+	now := time.Date(2026, 7, 6, 12, 0, 0, 0, time.UTC)
+	within := now.Add(types.MaxBreakGlassWindow - time.Minute).Format(time.RFC3339)
+	beyond := now.Add(types.MaxBreakGlassWindow + time.Minute).Format(time.RFC3339)
+	if _, ok := parseBreakGlass(map[string]string{LabelBreakGlass: "r", LabelBreakGlassExpires: within}, now); !ok {
+		t.Fatal("an expiry inside the window must be honoured")
+	}
+	bg, ok := parseBreakGlass(map[string]string{LabelBreakGlass: "r", LabelBreakGlassExpires: beyond}, now)
+	if ok || !bg.TooFar {
+		t.Fatalf("an expiry beyond the window must be refused: ok=%v %+v", ok, bg)
+	}
+	g := Gate{Policy: Policy{Enabled: true, Signature: sigBlockPolicy()}, Signature: untrustedVerifier(), Now: func() time.Time { return now }}
+	v := g.Evaluate(context.Background(), Input{PinnedRef: "repo@sha256:abc", Labels: map[string]string{LabelBreakGlass: "r", LabelBreakGlassExpires: "2999-01-01T00:00:00Z"}})
+	if v.Decision != DecisionBlock || !strings.Contains(strings.Join(v.Reasons, ";"), "days ahead") {
+		t.Fatalf("far-future break-glass must block with a reason: %s %v", v.Decision, v.Reasons)
 	}
 }

@@ -287,3 +287,14 @@ func TestTrimOutput(t *testing.T) {
 		t.Errorf("long output not marked as truncated: ends in %q", long[len(long)-10:])
 	}
 }
+
+func TestExecRunner_RelativeRootAndHookRefused(t *testing.T) {
+	if _, err := (ExecRunner{HooksRoot: "hooks"}).Run(context.Background(), "/hooks/x.sh", Context{}, time.Second); err == nil ||
+		!strings.Contains(err.Error(), "absolute") {
+		t.Fatalf("relative hooks_root must be refused, got %v", err)
+	}
+	dir := t.TempDir()
+	if _, err := (ExecRunner{HooksRoot: dir}).Run(context.Background(), "x.sh", Context{}, time.Second); !errors.Is(err, ErrHookOutsideRoot) {
+		t.Fatalf("relative hook path must be refused, got %v", err)
+	}
+}

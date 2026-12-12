@@ -445,6 +445,12 @@ const (
 	MaxHealthTimeout = time.Hour
 )
 
+// MaxBreakGlassWindow is the furthest ahead a break-glass expiry may be set
+// (bulwark.verify.break-glass-expires). A break-glass is a one-off,
+// time-boxed override; an expiry beyond this window is refused, so "must
+// expire" cannot be satisfied nominally with a far-future date.
+const MaxBreakGlassWindow = 30 * 24 * time.Hour
+
 // MaxSnapshotTargetLen bounds an operator-supplied snapshot target (a ZFS
 // dataset, Btrfs subvolume or restic path).
 const MaxSnapshotTargetLen = 256

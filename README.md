@@ -168,8 +168,9 @@ labels:
   bulwark.verify.break-glass-expires: "2026-07-10T00:00:00Z"   # required, RFC3339
 ```
 
-A non-empty reason and an expiry are both required: a missing, past or
-unparseable expiry is **not** honored (fail-closed). Only labels the operator
+A non-empty reason and an expiry no more than 30 days ahead are both required:
+a missing, past, unparseable or too-distant expiry is **not** honored
+(fail-closed). Only labels the operator
 sets on the container count; a break-glass label baked into the image by its
 publisher is ignored. Every honored override is stamped into the append-only
 audit log and counted in `/metrics`.
@@ -488,8 +489,9 @@ idempotent so a crash-and-restart never leaves state half-applied.
 
 - **Fail-closed by design.** An enabled verify axis that cannot be evaluated
   blocks; an unset signature mode defaults to `block`; a break-glass label
-  with no expiry, an invalid or expired one, or one baked into the image is
-  ignored rather than honored. Hooks run only from `hooks_root` (default
+  with no expiry, an invalid, expired or over-30-day one, or one baked into
+  the image is ignored rather than honored. `bulwark.*` labels baked into an
+  image are never honoured (except `bulwark.risk`, which only raises risk). Hooks run only from `hooks_root` (default
   `/hooks`).
 - **Pinned, digest-verified tooling.** The signature axis refuses to trust an
   ambient `cosign`: both the expected version and the binary's `sha256` digest

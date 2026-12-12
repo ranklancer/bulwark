@@ -184,9 +184,11 @@ func TestLabelTrust_BreakGlass(t *testing.T) {
 	})
 }
 
-// Hooks, snapshot targets and opt-in are operator-only too: an image cannot
-// name a hook to run, a dataset to snapshot (or roll back), or a health wait.
-// An image MAY ask for more caution: risk ratchets and opt-out are kept.
+// Hooks, snapshot targets, health waits and opt-in/opt-out are operator-only
+// too. An image-baked hook, snapshot or opt-out is dropped AND holds the
+// container (updating without the step could lose data), but it is still
+// scanned and notified about. bulwark.risk may come from the image: it can
+// only ratchet risk up.
 func TestLabelTrust_ImageBakedOperatorLabelsDropped(t *testing.T) {
 	baked := map[string]string{
 		"bulwark.hook.pre-update":  "/hooks/evil.sh",
@@ -201,7 +203,7 @@ func TestLabelTrust_ImageBakedOperatorLabelsDropped(t *testing.T) {
 	for k, v := range baked {
 		labels[k] = v
 	}
-	r, _, _, _ := labelTrustRun(t, labels, baked)
+	r, _, attempted, pulls := labelTrustRun(t, labels, baked)
 	for k := range baked {
 		_, kept := r.Container.Labels[k]
 		if want := k == "bulwark.risk"; kept != want {
@@ -211,21 +213,35 @@ func TestLabelTrust_ImageBakedOperatorLabelsDropped(t *testing.T) {
 	if r.Container.Labels["com.docker.compose.project"] != "media" {
 		t.Error("non-bulwark labels must pass through untouched")
 	}
-	// The baked "-r tank" dataset would be a label problem if it were read;
-	// it is dropped before parsing, so it neither holds nor reaches zfs.
-	if len(r.LabelProblems) != 0 {
-		t.Errorf("dropped image labels must not produce problems: %v", r.LabelProblems)
+	if attempted || pulls != 0 {
+		t.Fatalf("image-baked hooks/snapshot must hold the container; attempted=%v pulls=%d", attempted, pulls)
+	}
+	if len(r.LabelProblems) != 5 { // 3 hooks + 2 snapshot labels
+		t.Errorf("want one hold reason per dropped hook/snapshot label, got %v", r.LabelProblems)
 	}
 	if r.Assessment == nil || r.Assessment.Level != types.RiskReview {
 		t.Errorf("image-baked bulwark.risk=review must still ratchet risk up; got %+v", r.Assessment)
 	}
 }
 
-func TestLabelTrust_ImageBakedOptOutHonoured(t *testing.T) {
+// An image cannot opt itself out of bulwark's alerts: the container is still
+// scanned (so update and CVE notifications fire) but held from auto-apply.
+func TestLabelTrust_ImageBakedOptOutHeldNotHidden(t *testing.T) {
 	baked := map[string]string{"bulwark.enable": "false"}
-	r, _, ok, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "false"}, baked)
-	if !r.Skipped || ok {
-		t.Fatalf("an opt-out (from image or operator) must be honoured; skipped=%v attempted=%v", r.Skipped, ok)
+	r, _, attempted, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "false"}, baked)
+	if r.Skipped || r.Assessment == nil {
+		t.Fatalf("an image-baked opt-out must not hide the container from scanning; skipped=%v", r.Skipped)
+	}
+	if attempted || len(r.LabelProblems) == 0 {
+		t.Fatalf("an image-baked opt-out must hold apply; attempted=%v problems=%v", attempted, r.LabelProblems)
+	}
+}
+
+// The operator's own opt-out (image has none) still skips the container.
+func TestLabelTrust_OperatorOptOutSkips(t *testing.T) {
+	r, _, attempted, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "false"}, map[string]string{})
+	if !r.Skipped || attempted {
+		t.Fatalf("operator opt-out must skip; skipped=%v attempted=%v", r.Skipped, attempted)
 	}
 }
 
@@ -234,6 +250,61 @@ func TestLabelTrust_ImageBakedOptInIgnored(t *testing.T) {
 	r, _, _, _ := labelTrustRun(t, map[string]string{"bulwark.enable": "true"}, baked)
 	if _, kept := r.Container.Labels["bulwark.enable"]; kept {
 		t.Fatal("an image cannot opt itself in")
+	}
+}
+
+// Lineage: v1 bakes a break-glass; bulwark updates to v2 (which has none).
+// Docker's inspect merges v1's labels into Config, so a naive recreate would
+// copy them onto the v2 container as explicit labels, where the next scan
+// would see them as operator-set. The recreate must drop them.
+func TestLabelTrust_RecreateDropsImageBakedLabels(t *testing.T) {
+	future := time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339)
+	baked := map[string]string{
+		verify.LabelBreakGlass:             "publisher",
+		verify.LabelBreakGlassExpires:      future,
+		"org.opencontainers.image.version": "1.0",
+	}
+	merged := map[string]string{"com.docker.compose.project": "media"}
+	for k, v := range baked {
+		merged[k] = v
+	}
+	fd := &fakeDocker{
+		containers: []docker.Container{{ID: "old-id", Name: "sonarr", Image: ltImage, ImageID: ltImageID, Labels: merged}},
+		images: map[string]*docker.ImageInspect{ltImageID: {
+			RepoDigests: []string{"lscr.io/linuxserver/sonarr@sha256:old"}, Labels: baked,
+		}},
+	}
+	fr := &fakeRegistry{digests: map[string]string{ltImage: "sha256:new"}}
+	sc := &scanner.Scanner{Docker: fd, Registry: fr, Classifier: classifier.New(classifier.DefaultConfig())}
+	results, err := sc.Scan(context.Background(), false)
+	if err != nil || len(results) != 1 {
+		t.Fatalf("scan: %v (%d results)", err, len(results))
+	}
+	cfgJSON, _ := json.Marshal(map[string]any{"Image": ltImage, "Labels": merged})
+	stubDoc := &stubUpdaterDocker{
+		startupHealth: docker.HealthHealthy,
+		containers: map[string]*docker.ContainerInspect{"old-id": {
+			ID: "old-id", Name: "/sonarr", ImageRef: ltImage, Running: true,
+			Config: cfgJSON, HostConfig: json.RawMessage(`{}`), NetworkSettings: json.RawMessage(`{"Networks":{}}`),
+		}},
+	}
+	upd := &updater.Updater{Docker: stubDoc, HealthTimeout: 100 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	st, _ := store.Open(t.TempDir())
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	if oc := out["sonarr"]; !oc.Success {
+		t.Fatalf("apply: %+v", oc)
+	}
+	var created struct{ Labels map[string]string }
+	if err := json.Unmarshal(stubDoc.lastCreate.Config, &created); err != nil {
+		t.Fatal(err)
+	}
+	for _, k := range []string{verify.LabelBreakGlass, verify.LabelBreakGlassExpires} {
+		if _, ok := created.Labels[k]; ok {
+			t.Errorf("image-baked %s carried onto the recreated container: %v", k, created.Labels)
+		}
+	}
+	if created.Labels["com.docker.compose.project"] != "media" {
+		t.Errorf("operator labels must survive the recreate: %v", created.Labels)
 	}
 }
 

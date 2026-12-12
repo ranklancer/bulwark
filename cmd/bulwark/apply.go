@@ -190,6 +190,8 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		// Forward labels so verify-before-pull honors a break-glass override
 		// (operator-set labels only; see the hook comment above).
 		opts.Labels = r.Container.Labels
+		// Never carry an image-baked bulwark.* label onto the next image.
+		opts.DropLabels = r.ImageBakedLabels
 		logger.Info("apply: starting", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", opts.SnapshotTarget, "project", project)
 		// Pass the SAME digest-pinned target the trust gate above just verified
 		// (pinnedRef(r), the identical helper used at the gate call ~30 lines up)

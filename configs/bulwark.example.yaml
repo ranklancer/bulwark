@@ -160,10 +160,11 @@ hooks:
 #   bulwark.snapshot.dataset: pool/x   snapshot target
 #   bulwark.snapshot.auto: "true"      infer the snapshot target from bind mounts
 #   bulwark.verify.break-glass: "why"  let a trust-gate block through (audited)
-#   bulwark.verify.break-glass-expires: 2026-01-02T15:04:05Z   REQUIRED with break-glass
+#   bulwark.verify.break-glass-expires: 2026-01-02T15:04:05Z   REQUIRED, <= 30 days ahead
 # Only labels set on the container (compose labels, docker run --label) count.
-# bulwark.* labels baked into an image by its publisher are ignored, except
-# bulwark.risk and bulwark.enable: "false", which can only make bulwark do less.
+# bulwark.* labels baked into an image by its publisher are ignored (except
+# bulwark.risk, which only raises risk); a baked hook, snapshot or opt-out
+# label holds the container from auto-apply until you set your own value.
 
 # Private-registry credentials. Bulwark resolves credentials in this
 # order: explicit YAML hosts first, then ~/.docker/config.json (if

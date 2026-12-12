@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // Gate is the deploy-time trust engine. It composes the signature and
@@ -162,6 +163,8 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 			switch {
 			case bg.NoExpiry:
 				v.Reasons = append(v.Reasons, "break-glass present but has no "+LabelBreakGlassExpires+" — blocking")
+			case bg.TooFar:
+				v.Reasons = append(v.Reasons, fmt.Sprintf("break-glass expiry is more than %d days ahead — blocking", int(types.MaxBreakGlassWindow.Hours()/24)))
 			case bg.Reason != "" && bg.Expired:
 				v.Reasons = append(v.Reasons, "break-glass present but expired — blocking")
 			}

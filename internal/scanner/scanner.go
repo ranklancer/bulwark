@@ -78,7 +78,12 @@ type Result struct {
 	// honoured. The container is still scanned and notified about, but it is
 	// held: never auto-applied until the labels are fixed.
 	LabelProblems []string
-	Err           error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
+	// ImageBakedLabels lists the bulwark.* label keys the running image baked
+	// in. They have already been removed from Container.Labels; the apply
+	// pipeline also removes them from the recreated container so they are not
+	// carried forward as explicit labels onto the next image.
+	ImageBakedLabels []string
+	Err              error // non-nil for unexpected errors; expected misses (e.g. unparseable ref) populate SkipReason instead
 }
 
 // HasUpdate reports whether the registry advertises a different digest than
@@ -155,13 +160,15 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			insp = got
 		}
 	}
-	var labelSourceProblems []string
+	var labelSourceProblems, imageBaked []string
 	if insp != nil {
-		trusted, removed := docker.OperatorLabels(c.Labels, insp.Labels)
-		c.Labels = trusted
-		if len(removed) > 0 {
-			s.logger().Info("scan: ignoring bulwark label(s) baked into the image; only the operator may set them",
-				"container", c.Name, "labels", strings.Join(removed, ","))
+		src := docker.OperatorLabels(c.Labels, insp.Labels)
+		c.Labels = src.Labels
+		imageBaked = src.Removed
+		labelSourceProblems = src.Problems
+		if len(src.Removed) > 0 {
+			s.logger().Warn("scan: ignoring bulwark label(s) baked into the image; only the operator may set them",
+				"container", c.Name, "labels", strings.Join(src.Removed, ","))
 		}
 	} else if gated := docker.GatedLabels(c.Labels); len(gated) > 0 {
 		// Fail closed: without the image's labels we cannot tell an
@@ -171,7 +178,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			"cannot verify that %s were set by the operator (running image could not be inspected)",
 			strings.Join(gated, ", ")))
 	}
-	r := Result{Container: c}
+	r := Result{Container: c, ImageBakedLabels: imageBaked}
 
 	overrides := docker.ParseLabels(c.Labels)
 	overrides.Problems = append(overrides.Problems, labelSourceProblems...)

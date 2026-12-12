@@ -122,10 +122,11 @@ blocked (for example, a vendor image that is not yet signed). It is set with
 container labels:
 
 - `bulwark.verify.break-glass` — a non-empty human reason. Required to activate.
-- `bulwark.verify.break-glass-expires` — RFC3339 timestamp. Required: a
-  break-glass with no expiry, or with a past or unparseable one, is not
-  honoured (fail-closed), and a container carrying a break-glass with no or an
-  unparseable expiry is held from auto-apply until the label is fixed.
+- `bulwark.verify.break-glass-expires` — RFC3339 timestamp, at most 30 days
+  ahead. Required: a break-glass with no expiry, or with a past, unparseable or
+  too-distant one, is not honoured (fail-closed), and a container carrying a
+  break-glass with a missing, unparseable or too-distant expiry is held from
+  auto-apply until the label is fixed.
 
 Only the operator can grant break-glass. Docker copies an image's own `LABEL`s
 onto every container made from it, so the scanner compares each container's
@@ -133,7 +134,20 @@ onto every container made from it, so the scanner compares each container's
 supplied before the gate sees them. A label the operator set in compose (or
 with `docker run --label`) to a value that differs from the image's is kept. If
 the running image cannot be inspected, the container is held from auto-apply,
-because the source of its labels cannot be established.
+because the source of its labels cannot be established. When bulwark recreates
+a container it removes the old image's `bulwark.*` labels from the new
+container, so they are never carried forward and mistaken for the operator's.
+
+The same rule covers every `bulwark.*` label except `bulwark.risk` (which can
+only raise risk). An image-baked hook, snapshot or `bulwark.enable: "false"`
+label holds the container from auto-apply rather than letting it update
+without that step; it is still scanned and notified about. To override an
+image's label, set the same key on the container to a different value (`""`
+for no hook).
+
+Upgrading: a break-glass label with no expiry now holds its container, and
+hooks run only from `hooks.hooks_root` (default `/hooks`, absolute paths only),
+so a hook elsewhere fails and a failing pre-update hook aborts the update.
 
 Break-glass is intentionally easy to set but never silent: every honoured
 override is written to the append-only audit log and counted in metrics.

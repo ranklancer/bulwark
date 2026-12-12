@@ -119,7 +119,10 @@ func (e ExecRunner) Run(ctx context.Context, path string, hctx Context, timeout 
 	if path == "" {
 		return nil, errors.New("hooks: empty path")
 	}
-	if err := pathInRoot(path, e.Root()); err != nil {
+	// Run the symlink-resolved path that was checked, not the one supplied,
+	// so a symlink swapped between check and exec cannot escape the root.
+	resolved, err := pathInRoot(path, e.Root())
+	if err != nil {
 		return nil, err
 	}
 	if timeout == 0 {
@@ -131,7 +134,8 @@ func (e ExecRunner) Run(ctx context.Context, path string, hctx Context, timeout 
 		defer cancel()
 	}
 
-	cmd := exec.CommandContext(ctx, path)
+	cmd := exec.CommandContext(ctx, resolved) // #nosec G204 -- resolved is confined to the operator's hooks_root by pathInRoot; no shell, no args
+	cmd.Dir = filepath.Dir(resolved)
 	// Inherit a minimal-ish environment: we do NOT pass through os.Environ()
 	// blindly, because the daemon has secrets in env (webhook URLs, GitHub
 	// PATs) that hooks have no business seeing. Hooks get only PATH and
@@ -164,37 +168,33 @@ func safeBaseEnv() []string {
 // hookPath that's itself a symlink, or that points through a symlinked
 // directory, can't escape. Returns ErrHookOutsideRoot when the
 // containment check fails.
-func pathInRoot(hookPath, root string) error {
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return fmt.Errorf("hooks: resolve hooks_root: %w", err)
+func pathInRoot(hookPath, root string) (string, error) {
+	if !filepath.IsAbs(root) {
+		return "", fmt.Errorf("hooks: hooks_root %q must be an absolute path", root)
 	}
-	resolvedRoot, err := filepath.EvalSymlinks(absRoot)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
 	if err != nil {
-		return fmt.Errorf("hooks: hooks_root %s does not exist or is not accessible: %w", root, err)
+		return "", fmt.Errorf("hooks: hooks_root %s does not exist or is not accessible: %w", root, err)
 	}
-
-	absHook, err := filepath.Abs(hookPath)
-	if err != nil {
-		return fmt.Errorf("hooks: resolve hook path: %w", err)
+	if !filepath.IsAbs(hookPath) {
+		return "", fmt.Errorf("%w: hook path %q must be absolute", ErrHookOutsideRoot, hookPath)
 	}
-	resolvedHook, err := filepath.EvalSymlinks(absHook)
+	resolvedHook, err := filepath.EvalSymlinks(hookPath)
 	if err != nil {
 		// Hook script doesn't exist (or unreadable). Fall back to the
-		// pre-symlink absolute path for the containment check, then let
-		// the os/exec call surface the missing-file error in its own
-		// idiom — separation of concerns.
-		resolvedHook = absHook
+		// cleaned path for the containment check, then let the os/exec
+		// call surface the missing-file error in its own idiom.
+		resolvedHook = filepath.Clean(hookPath)
 	}
 
 	rel, err := filepath.Rel(resolvedRoot, resolvedHook)
 	if err != nil {
-		return ErrHookOutsideRoot
+		return "", ErrHookOutsideRoot
 	}
 	if rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
-		return fmt.Errorf("%w: %s", ErrHookOutsideRoot, hookPath)
+		return "", fmt.Errorf("%w: %s", ErrHookOutsideRoot, hookPath)
 	}
-	return nil
+	return resolvedHook, nil
 }
 
 // FakeRunner is the test double. It records every call and returns
