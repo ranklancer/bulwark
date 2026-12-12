@@ -77,8 +77,21 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			continue
 		}
 		project := r.Container.ComposeProject()
-		if project != "" {
-			if peer, blocked := failedStacks[project]; blocked {
+		// bulwark.depends-on: never apply on top of a dependency that did not
+		// apply cleanly this cycle (failed, rolled back, held or skipped).
+		depPeer := ""
+		for _, dep := range r.Dependencies {
+			if oc, ok := out[dep]; ok && !oc.Success {
+				depPeer = dep
+				break
+			}
+		}
+		if project != "" || depPeer != "" {
+			peer, blocked := failedStacks[project]
+			if project == "" || !blocked {
+				peer, blocked = depPeer, depPeer != ""
+			}
+			if blocked {
 				oc := applyOutcome{
 					StackSkipped: true,
 					StackPeer:    peer,
@@ -91,6 +104,9 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 					"project", project,
 					"failed_peer", peer)
 				detail := fmt.Sprintf("compose project %q: peer %q failed earlier in this cycle", project, peer)
+				if project == "" || failedStacks[project] != peer {
+					detail = fmt.Sprintf("bulwark.depends-on: dependency %q did not apply cleanly earlier in this cycle", peer)
+				}
 				st.Audit(store.AuditEvent{
 					Action:    store.ActionStackSkipped,
 					Container: r.Container.Name,

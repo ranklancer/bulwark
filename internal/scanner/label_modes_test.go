@@ -1,7 +1,10 @@
 package scanner
 
 import (
+	"bytes"
 	"context"
+	"log/slog"
+	"strings"
 	"sync/atomic"
 	"testing"
 
@@ -76,18 +79,46 @@ func TestOptIn_ImageBakedEnableDoesNotOptIn(t *testing.T) {
 	}
 }
 
-func TestOptIn_UnverifiableLabelIgnored(t *testing.T) {
-	// Image cannot be inspected: the label's source is unknown, so it cannot opt in.
+func TestOptIn_UnverifiableLabelHeldNotHidden(t *testing.T) {
+	// Image cannot be inspected: the label's source is unknown. It cannot opt
+	// in, but the container is scanned, reported and held rather than hidden.
 	r, _ := lmScan(t, config.LabelModeOptIn, map[string]string{"bulwark.enable": "true"}, nil, false)
-	if !r.Skipped {
-		t.Fatalf("unverifiable enable=true must not opt in: %+v", r)
+	if r.Skipped || len(r.LabelProblems) == 0 {
+		t.Fatalf("unverifiable enable=true must be held and reported: %+v", r)
 	}
 }
 
-func TestOptIn_BadEnableValueDoesNotOptIn(t *testing.T) {
-	r, _ := lmScan(t, config.LabelModeOptIn, map[string]string{"bulwark.enable": "maybe"}, nil, true)
-	if !r.Skipped {
-		t.Fatalf("unparseable enable must not opt in: %+v", r)
+func TestOptIn_BadEnableValueHeldNotHidden(t *testing.T) {
+	r, _ := lmScan(t, config.LabelModeOptIn, map[string]string{"bulwark.enable": "ture"}, nil, true)
+	if r.Skipped || len(r.LabelProblems) == 0 {
+		t.Fatalf("typo'd enable must be held and reported: %+v", r)
+	}
+}
+
+func TestOptIn_BakedSkipReasonExplainsWorkaround(t *testing.T) {
+	baked := map[string]string{"bulwark.enable": "true"}
+	r, _ := lmScan(t, config.LabelModeOptIn, baked, baked, true)
+	if !r.Skipped || !contains(r.SkipReason, "yes") {
+		t.Fatalf("skip reason should explain the baked label: %q", r.SkipReason)
+	}
+	// Operator spells it differently: opted in.
+	r, _ = lmScan(t, config.LabelModeOptIn, map[string]string{"bulwark.enable": "yes"}, baked, true)
+	if r.Skipped {
+		t.Fatalf("operator's different spelling must opt in: %+v", r)
+	}
+}
+
+func TestOptIn_WithMonitorOnly(t *testing.T) {
+	r, _ := lmScan(t, config.LabelModeOptIn, map[string]string{"bulwark.enable": "true", "bulwark.monitor-only": "true"}, nil, true)
+	if r.Skipped || !r.MonitorOnly {
+		t.Fatalf("opt-in + monitor-only: %+v", r)
+	}
+}
+
+func TestDependsOn_UnverifiableNotUsedForOrdering(t *testing.T) {
+	r, _ := lmScan(t, "", map[string]string{"bulwark.depends-on": "db"}, nil, false)
+	if len(r.Dependencies) != 0 {
+		t.Fatalf("unverifiable depends-on must not reorder peers: %v", r.Dependencies)
 	}
 }
 
@@ -188,10 +219,48 @@ func TestSortByDependencies_ExplicitUnknownAndCycleTolerated(t *testing.T) {
 		lmResult("", "", "a", "ghost", "b"),
 		lmResult("", "", "b", "a"),
 	}
-	got := SortByDependencies(in, nil)
-	if len(got) != 2 {
-		t.Fatalf("lost results: %v", names(got))
+	var buf bytes.Buffer
+	got := SortByDependencies(in, slog.New(slog.NewTextHandler(&buf, nil)))
+	if !equalNames(got, []string{"a", "b"}) {
+		t.Fatalf("cycle members must keep input order: %v", names(got))
 	}
+	if !strings.Contains(buf.String(), "ghost") || !strings.Contains(buf.String(), "cycle") {
+		t.Fatalf("unknown name and cycle must be logged: %s", buf.String())
+	}
+}
+
+func TestSortByDependencies_StandaloneGroupAmongStacks(t *testing.T) {
+	in := []Result{
+		lmResult("demo", "web", "demo-web-1"),
+		lmResult("", "", "app", "db"),
+		lmResult("demo", "api", "demo-api-1"),
+		lmResult("", "", "db"),
+	}
+	got := SortByDependencies(in, nil)
+	// a stack emits as one block at first sight; the standalone group at its first member
+	if !equalNames(got, []string{"demo-web-1", "demo-api-1", "db", "app"}) {
+		t.Fatalf("order = %v", names(got))
+	}
+}
+
+func TestSortByDependencies_ServiceNameBeatsContainerName(t *testing.T) {
+	a := lmResult("demo", "web", "web-container", "db")
+	svc := lmResult("demo", "db", "x-db-1")
+	other := lmResult("demo", "cache", "db") // container named "db", service "cache"
+	got := SortByDependencies([]Result{a, other, svc}, nil)
+	// the label resolves to service "db" (x-db-1), never the container named db
+	if indexOf(names(got), "x-db-1") > indexOf(names(got), "web-container") {
+		t.Fatalf("web must come after service db: %v", names(got))
+	}
+}
+
+func indexOf(s []string, v string) int {
+	for i, x := range s {
+		if x == v {
+			return i
+		}
+	}
+	return -1
 }
 
 func TestSortByDependencies_ComposeLabelIgnoresContainerNames(t *testing.T) {

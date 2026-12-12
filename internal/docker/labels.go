@@ -144,7 +144,7 @@ type LabelOverrides struct {
 	Enabled bool
 
 	// OptedIn is true only when a valid "bulwark.enable=true" label exists.
-	// Opt-in mode (config labels.mode) manages a container only when this is
+	// Opt-in mode (config label_mode) manages a container only when this is
 	// set; an absent or unparseable label never opts a container in.
 	OptedIn bool
 

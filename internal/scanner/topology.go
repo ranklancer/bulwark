@@ -12,7 +12,7 @@ import (
 // against the compose service names and container names of the same project.
 // Standalone results (no com.docker.compose.project label) pass through in
 // their original order, unless one of them carries bulwark.depends-on: then
-// they are sorted as one group, by container name, at the first standalone
+// they are sorted as one group (stable, input order) at the first standalone
 // result's position.
 //
 // Output positioning across stacks is deterministic and locality-
@@ -121,6 +121,10 @@ func sortStack(all []Result, indexes []int, project string, logger *slog.Logger)
 				depLocal, ok = byContainer[d.name]
 			}
 			if !ok {
+				if d.byContainer && logger != nil {
+					logger.Warn("scanner: bulwark.depends-on names nothing in this scan; ignored",
+						"container", all[idx].Container.Name, "depends_on", d.name)
+				}
 				continue
 			}
 			if depLocal == local {
@@ -163,7 +167,7 @@ func sortStack(all []Result, indexes []int, project string, logger *slog.Logger)
 
 	if len(out) < n {
 		if logger != nil {
-			logger.Warn("scanner: dependency cycle in compose project; cycle members appended in input order",
+			logger.Warn("scanner: dependency cycle; cycle members appended in input order",
 				"project", project,
 				"cycle_count", n-len(out))
 		}

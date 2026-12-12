@@ -15,8 +15,11 @@ In `opt-out` mode (the default) bulwark manages every container except those
 labelled `bulwark.enable: "false"`. In `opt-in` mode bulwark manages only
 containers labelled `bulwark.enable: "true"`; every other container is ignored
 (no scan, no notification). An unparseable value, an image-baked
-`bulwark.enable: "true"`, or an image that cannot be inspected never opts a
-container in. Any other `label_mode` value is a startup error.
+`bulwark.enable: "true"` (the skip reason says so) or an image that cannot be
+inspected never opts a container in. An unparseable or unverifiable label is
+held: the container is scanned and reported but never applied. If an image bakes
+in `bulwark.enable: "true"`, opt in with a different spelling such as `"yes"`.
+`bulwark scan --apply` without `--config` runs in opt-out mode. Any other `label_mode` value is a startup error.
 
 ## Monitor-only
 
@@ -43,8 +46,8 @@ labels:
 Comma-separated names that must be applied before this container. Names match
 compose service names or container names within the same compose project;
 standalone containers (no compose project) match container names among other
-standalone containers. This adds to compose's own `depends_on`. It only orders
-applies: a failed dependency does not skip standalone dependents (compose
-projects keep their existing rule that a failure skips the rest of the
-project). Unknown names are ignored; cycles are tolerated with a warning. Names
+standalone containers. This adds to compose's own `depends_on`. It orders applies,
+and a dependent is skipped (reported as stack-skipped) when a dependency named
+by container name failed, rolled back or was held earlier in the same cycle.
+Unknown names are ignored with a warning; cycles are tolerated with a warning. Names
 may use letters, digits, `_`, `.` and `-`, at most 32 per label.

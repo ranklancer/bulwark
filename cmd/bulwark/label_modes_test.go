@@ -10,6 +10,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/notifier"
+	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
@@ -85,4 +86,60 @@ func TestMonitorOnly_NotifiesNeverApplies(t *testing.T) {
 	if evs[0].Action != types.ActionNeedsReview {
 		t.Errorf("action = %v", evs[0].Action)
 	}
+}
+
+func TestFilterByApproval_KeepsMonitorOnly(t *testing.T) {
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := st.RecordDecision(store.ApprovalRecord{
+		ApprovalKey: store.ApprovalKey{ContainerID: "watched", RegistryDigest: "sha256:new"},
+		Decision:    store.DecisionApproved, DecidedAt: time.Now(),
+	}); err != nil {
+		t.Fatal(err)
+	}
+	evs := []notifier.Event{
+		{Container: "watched", RegistryDigest: "sha256:new", MonitorOnly: true},
+		{Container: "watched", RegistryDigest: "sha256:new"},
+	}
+	kept, decided := filterByApproval(st, evs, slog.Default())
+	if len(kept) != 1 || !kept[0].MonitorOnly || decided != 1 {
+		t.Fatalf("approval must silence only the non-monitor-only event: kept=%+v decided=%d", kept, decided)
+	}
+}
+
+func TestApply_FailedDependencySkipsStandaloneDependent(t *testing.T) {
+	mk := func(name string, deps ...string) scanner.Result {
+		return scanner.Result{
+			Container:      docker.Container{ID: name + "-id", Name: name, Image: ltImage},
+			Reference:      mustRef(t, ltImage),
+			LocalDigest:    "sha256:old",
+			RegistryDigest: "sha256:new",
+			Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
+			Dependencies:   deps,
+		}
+	}
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The updater has no containers to inspect, so every apply fails.
+	upd := &updater.Updater{Docker: &stubUpdaterDocker{}, HealthTimeout: 50 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	out := applyEligibleUpdates(context.Background(), []scanner.Result{mk("app", "db"), mk("db")}, upd, st, nil, slog.Default(), nil, nil, nil)
+	if out["db"].Err == nil {
+		t.Fatalf("db should have failed: %+v", out["db"])
+	}
+	if !out["app"].StackSkipped || out["app"].StackPeer != "db" {
+		t.Fatalf("app must be skipped behind failed db: %+v", out["app"])
+	}
+}
+
+func mustRef(t *testing.T, s string) registry.Reference {
+	t.Helper()
+	ref, err := registry.Parse(s)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref
 }

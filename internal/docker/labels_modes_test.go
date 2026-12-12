@@ -49,7 +49,7 @@ func TestParseLabels_DependsOn(t *testing.T) {
 			t.Errorf("%q should be a problem: %+v", bad, p)
 		}
 	}
-	many := strings.TrimSuffix(strings.Repeat("a,", 0), ",")
+	many := ""
 	for i := 0; i < maxDependsOn+1; i++ {
 		many += "n" + string(rune('a'+i%26)) + string(rune('a'+i/26)) + ","
 	}
