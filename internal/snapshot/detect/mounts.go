@@ -65,15 +65,16 @@ func loadMountTable(ctx context.Context, probeFS fs.FS, r snapshot.Runner) (*Mou
 	if err != nil || r == nil || !r.Available(ctx, "zfs") {
 		return tbl, err
 	}
-	zfsMounts, ok := listZFSMounts(ctx, r)
+	zfsMounts, legacy, ok := listZFSMounts(ctx, r)
 	if !ok {
 		return tbl, nil
 	}
 	// The zfs tool answered: its host mountpoints replace whatever ZFS
-	// rows bulwark's own namespace showed.
+	// rows bulwark's own namespace showed, except for datasets with
+	// mountpoint=legacy, whose mount path only /proc/mounts knows.
 	merged := make([]Mount, 0, len(tbl.all)+len(zfsMounts))
 	for _, m := range tbl.all {
-		if m.FSType != "zfs" {
+		if m.FSType != "zfs" || legacy[m.Source] {
 			merged = append(merged, m)
 		}
 	}
@@ -120,19 +121,28 @@ func loadMountTableFromFS(probeFS fs.FS) (*MountTable, error) {
 }
 
 // listZFSMounts returns every mounted ZFS filesystem with a real
-// mountpoint ("legacy", "none" and "-" are skipped; legacy mounts still
-// appear through /proc/mounts only if the zfs tool is absent).
-func listZFSMounts(ctx context.Context, r snapshot.Runner) ([]Mount, bool) {
+// mountpoint, plus the names of datasets with mountpoint=legacy (mounted
+// through fstab, so their path comes from /proc/mounts). "none" and "-"
+// are skipped.
+func listZFSMounts(ctx context.Context, r snapshot.Runner) ([]Mount, map[string]bool, bool) {
 	out, err := r.Run(ctx, "zfs", "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted")
 	if err != nil {
-		return nil, false
+		return nil, nil, false
 	}
 	var mounts []Mount
+	legacy := map[string]bool{}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
 		// -H separates fields with a single tab; mountpoints may hold spaces.
 		fields := strings.Split(sc.Text(), "\t")
-		if len(fields) != 3 || fields[2] != "yes" {
+		if len(fields) != 3 {
+			continue
+		}
+		if fields[1] == "legacy" {
+			legacy[fields[0]] = true
+			continue
+		}
+		if fields[2] != "yes" {
 			continue
 		}
 		mp := fields[1]
@@ -142,9 +152,9 @@ func listZFSMounts(ctx context.Context, r snapshot.Runner) ([]Mount, bool) {
 		mounts = append(mounts, Mount{Source: fields[0], MountPoint: filepath.Clean(mp), FSType: "zfs"})
 	}
 	if sc.Err() != nil {
-		return nil, false
+		return nil, nil, false
 	}
-	return mounts, true
+	return mounts, legacy, true
 }
 
 func sortDeepestFirst(mounts []Mount) {

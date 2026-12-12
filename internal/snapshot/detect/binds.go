@@ -14,6 +14,8 @@ import (
 type BindMount struct {
 	Source      string
 	Destination string
+	// ReadOnly is true for a ":ro" bind or a Mounts entry with ReadOnly.
+	ReadOnly bool
 }
 
 // ParseHostConfigBinds extracts the bind mounts from a container's
@@ -33,9 +35,10 @@ func ParseHostConfigBinds(rawHostConfig json.RawMessage) ([]BindMount, error) {
 	var hc struct {
 		Binds  []string `json:"Binds"`
 		Mounts []struct {
-			Type   string `json:"Type"`
-			Source string `json:"Source"`
-			Target string `json:"Target"`
+			Type     string `json:"Type"`
+			Source   string `json:"Source"`
+			Target   string `json:"Target"`
+			ReadOnly bool   `json:"ReadOnly"`
 		} `json:"Mounts"`
 	}
 	if err := json.Unmarshal(rawHostConfig, &hc); err != nil {
@@ -53,7 +56,7 @@ func ParseHostConfigBinds(rawHostConfig json.RawMessage) ([]BindMount, error) {
 		if m.Type != "bind" || !strings.HasPrefix(m.Source, "/") || m.Target == "" {
 			continue
 		}
-		out = append(out, BindMount{Source: m.Source, Destination: m.Target})
+		out = append(out, BindMount{Source: m.Source, Destination: m.Target, ReadOnly: m.ReadOnly})
 	}
 	return out, nil
 }
@@ -82,63 +85,123 @@ func parseBindEntry(entry string) (BindMount, bool) {
 		return BindMount{}, false
 	}
 
-	dest := rest
+	dest, opts := rest, ""
 	if i := strings.Index(rest, ":"); i >= 0 {
-		dest = rest[:i]
+		dest, opts = rest[:i], rest[i+1:]
 	}
 	if dest == "" {
 		return BindMount{}, false
 	}
-	return BindMount{Source: src, Destination: dest}, true
+	ro := false
+	for _, o := range strings.Split(opts, ",") {
+		if o == "ro" {
+			ro = true
+		}
+	}
+	return BindMount{Source: src, Destination: dest, ReadOnly: ro}, true
 }
 
-// InferTargetFromBinds walks a container's bind mounts in order and
-// returns the first one that lives on a snapshot-capable filesystem,
-// translated into a backend-specific target string. Returns empty
-// string + ok=false when no bind matches a known mount.
-//
-// When multiple binds resolve to the same dataset/subvolume, the first
-// one wins — Bulwark snapshots once per container, so it doesn't matter
-// which of several aliased binds yields the target.
+// InferTargetFromBinds returns the single snapshot target the
+// container's writable binds resolve to (see ResolveTarget), ignoring
+// other containers. ok is false when there is none or more than one.
 func InferTargetFromBinds(binds []BindMount, tbl *MountTable) (target string, ok bool) {
-	if tbl == nil {
-		return "", false
-	}
-	for _, b := range binds {
-		m, found := tbl.FindContaining(b.Source)
-		if !found {
-			continue
-		}
-		t := tbl.InferSnapshotTarget(m, b.Source)
-		if t != "" {
-			return t, true
-		}
-	}
-	return "", false
+	t, err := ResolveTarget(binds, nil, tbl, "")
+	return t, err == nil
 }
 
-// ErrNoTarget means none of the container's bind mounts lives on a
-// filesystem bulwark can snapshot (or the host path could not be mapped).
-var ErrNoTarget = errors.New("no bind mount on a snapshot-capable filesystem")
+// ErrNoTarget means none of the container's writable bind mounts lives
+// on a filesystem bulwark can snapshot (or the host path could not be
+// mapped).
+var ErrNoTarget = errors.New("no writable bind mount on a snapshot-capable filesystem")
+
+// ErrAmbiguousTarget means the container's writable binds span more than
+// one dataset or subvolume, or one of them lies on a snapshot-capable
+// filesystem but cannot be mapped. One snapshot would not cover all its
+// data, so auto-inference refuses.
+var ErrAmbiguousTarget = errors.New("writable binds do not resolve to exactly one snapshot target")
 
 // ErrSharedTarget means another running container binds into the
 // inferred snapshot target. Restoring that snapshot would revert the
 // other container's data underneath it, so auto-inference refuses.
 var ErrSharedTarget = errors.New("snapshot target is shared with another running container")
 
-// ResolveTarget infers the snapshot target for a container from its own
-// bind mounts and refuses when any container in others (name -> binds;
-// the caller passes the other running containers, not this one) has a
-// bind that resolves to the same target. Fail-closed: callers must not
-// fall back to "no snapshot" on error.
-func ResolveTarget(self []BindMount, others map[string][]BindMount, tbl *MountTable) (string, error) {
-	target, ok := InferTargetFromBinds(self, tbl)
-	if !ok {
-		srcs := make([]string, 0, len(self))
-		for _, b := range self {
-			srcs = append(srcs, b.Source)
+// resolved is one bind mapped to a snapshot target. root is the host
+// path the target covers: the dataset's mountpoint or the subvolume path.
+type resolved struct {
+	target, root string
+}
+
+// resolveBind maps a bind source to its snapshot target. found reports
+// whether the source lies on a candidate filesystem at all (fsType, when
+// set, restricts candidates to the active backend's filesystem; the root
+// filesystem "/" is never a candidate, so binds like /etc/localtime or
+// the Docker socket can never select the OS root dataset). r.target is
+// "" when the source is on a candidate filesystem but cannot be mapped.
+func (t *MountTable) resolveBind(source, fsType string) (r resolved, found bool) {
+	m, ok := t.FindContaining(source)
+	if !ok || m.MountPoint == "/" || (fsType != "" && m.FSType != fsType) {
+		return resolved{}, false
+	}
+	tgt := t.InferSnapshotTarget(m, source)
+	if tgt == "" {
+		return resolved{}, true
+	}
+	if m.FSType == "zfs" {
+		return resolved{target: tgt, root: m.MountPoint}, true
+	}
+	return resolved{target: tgt, root: tgt}, true
+}
+
+// ResolveTarget infers the snapshot target for a container and refuses
+// when restoring it would be unsafe. Rules:
+//
+//   - Only writable binds choose the target; read-only binds and binds on
+//     filesystems bulwark cannot snapshot (including "/") are ignored.
+//   - The writable binds on candidate filesystems must all resolve to one
+//     target (ErrNoTarget for none, ErrAmbiguousTarget for several or for
+//     one that cannot be mapped).
+//   - Another container in others (name -> binds; the caller passes the
+//     other running containers, not this one) makes the target shared
+//     (ErrSharedTarget) when one of its binds lies inside the target and
+//     resolves to the same target or cannot be mapped, or when a writable
+//     bind of its covers the target from above (Docker binds are
+//     recursive). A bind inside the target on a separate child dataset
+//     or subvolume is not affected by the restore and does not count.
+//
+// fsType, when non-empty, limits candidates to that filesystem ("zfs" or
+// "btrfs", the active backend). Fail-closed: callers must not fall back
+// to "no snapshot" on error.
+func ResolveTarget(self []BindMount, others map[string][]BindMount, tbl *MountTable, fsType string) (string, error) {
+	if tbl == nil {
+		return "", fmt.Errorf("%w: no mount table", ErrNoTarget)
+	}
+	var chosen resolved
+	var targets []string
+	writable := 0
+	for _, b := range self {
+		if b.ReadOnly {
+			continue
 		}
-		return "", fmt.Errorf("%w (bind sources: %s)", ErrNoTarget, strings.Join(srcs, ", "))
+		writable++
+		r, found := tbl.resolveBind(b.Source, fsType)
+		if !found {
+			continue
+		}
+		if r.target == "" {
+			return "", fmt.Errorf("%w: a writable bind could not be mapped to a dataset or subvolume", ErrAmbiguousTarget)
+		}
+		if chosen.target == "" {
+			chosen = r
+		}
+		if r.target != chosen.target && !containsString(targets, r.target) {
+			targets = append(targets, r.target)
+		}
+	}
+	if chosen.target == "" {
+		return "", fmt.Errorf("%w (%d writable binds checked)", ErrNoTarget, writable)
+	}
+	if len(targets) > 0 {
+		return "", fmt.Errorf("%w: %s and %s", ErrAmbiguousTarget, chosen.target, strings.Join(targets, ", "))
 	}
 	names := make([]string, 0, len(others))
 	for n := range others {
@@ -148,29 +211,37 @@ func ResolveTarget(self []BindMount, others map[string][]BindMount, tbl *MountTa
 	var sharers []string
 	for _, n := range names {
 		for _, b := range others[n] {
-			if sharesTarget(tbl, b.Source, target) {
+			if tbl.sharesTarget(b, chosen, fsType) {
 				sharers = append(sharers, n)
 				break
 			}
 		}
 	}
 	if len(sharers) > 0 {
-		return "", fmt.Errorf("%w: %s is also used by %s", ErrSharedTarget, target, strings.Join(sharers, ", "))
+		return "", fmt.Errorf("%w: %s is also used by %s", ErrSharedTarget, chosen.target, strings.Join(sharers, ", "))
 	}
-	return target, nil
+	return chosen.target, nil
 }
 
-// sharesTarget reports whether a bind source resolves to target. A Btrfs
-// source whose subvolume cannot be determined counts as shared when it
-// lies under target: unknown is treated as unsafe.
-func sharesTarget(tbl *MountTable, source, target string) bool {
-	m, found := tbl.FindContaining(source)
-	if !found {
-		return false
+// sharesTarget applies ResolveTarget's sharing rule to one bind of
+// another container. Unknown counts as shared.
+func (t *MountTable) sharesTarget(b BindMount, target resolved, fsType string) bool {
+	src := filepath.Clean(b.Source)
+	if pathContains(target.root, src) {
+		r, _ := t.resolveBind(src, fsType)
+		return r.target == "" || r.target == target.target
 	}
-	got := tbl.InferSnapshotTarget(m, source)
-	if got == target {
-		return true
+	// The other container binds an ancestor of the target: the restore
+	// changes files it can write to. Read-only observers (a monitoring
+	// agent binding "/" read-only) are not counted.
+	return !b.ReadOnly && pathContains(src, target.root)
+}
+
+func containsString(list []string, s string) bool {
+	for _, x := range list {
+		if x == s {
+			return true
+		}
 	}
-	return got == "" && m.FSType == "btrfs" && pathContains(target, filepath.Clean(source))
+	return false
 }

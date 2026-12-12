@@ -30,6 +30,13 @@ func (u *Updater) inferSnapshotTarget(ctx context.Context, insp *docker.Containe
 	if u.MountTable == nil {
 		return "", errors.New("no host mount table available")
 	}
+	// Auto-infer maps binds to ZFS datasets or Btrfs subvolumes; any
+	// other backend (restic, proxmox) would be handed a target it cannot
+	// use, so it is refused rather than guessed.
+	fsType := u.Snapshots.Name()
+	if fsType != "zfs" && fsType != "btrfs" {
+		return "", fmt.Errorf("the %s backend does not support auto-inferred targets; set an explicit target", fsType)
+	}
 	self, err := detect.ParseHostConfigBinds(insp.HostConfig)
 	if err != nil {
 		return "", fmt.Errorf("parse binds: %w", err)
@@ -60,5 +67,5 @@ func (u *Updater) inferSnapshotTarget(ctx context.Context, insp *docker.Containe
 		}
 		others[c.Name] = binds
 	}
-	return detect.ResolveTarget(self, others, u.MountTable)
+	return detect.ResolveTarget(self, others, u.MountTable, fsType)
 }

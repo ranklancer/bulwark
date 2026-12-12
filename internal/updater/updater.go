@@ -275,7 +275,11 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// aborts here, before any container change: the operator asked for
 	// a data snapshot, so proceeding without one would be a silent
 	// downgrade.
-	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" {
+	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots == nil {
+		logger.Warn("updater: snapshot auto-infer requested but no snapshot backend is active; updating without a snapshot",
+			"container", originalName)
+	}
+	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots != nil {
 		target, err := u.inferSnapshotTarget(ctx, insp)
 		if err != nil {
 			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)

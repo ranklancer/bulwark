@@ -6,6 +6,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"strconv"
 	"strings"
 	"time"
 )
@@ -89,7 +90,7 @@ func (z *ZFSBackend) Restore(ctx context.Context, id string) error {
 	}
 	if len(newer) > 0 {
 		return fmt.Errorf("%w: %s is not the latest snapshot of %s (newer: %s)",
-			ErrNewerSnapshots, id, id[:at], strings.Join(newer, ", "))
+			ErrNewerSnapshots, id, id[:at], summarizeNames(newer))
 	}
 	if _, err := z.Runner.Run(ctx, "zfs", "rollback", id); err != nil {
 		return fmt.Errorf("zfs: rollback %s: %w", id, err)
@@ -97,32 +98,45 @@ func (z *ZFSBackend) Restore(ctx context.Context, id string) error {
 	return nil
 }
 
-// newerSnapshots lists every snapshot and bookmark of dataset (bulwark's or not)
-// created after id, ordered by creation transaction group. createtxg is
-// strictly ordered, unlike the creation property's one-second
-// resolution. It errors when id itself is not among the dataset's
-// snapshots, so a stale or mistyped id never reaches `zfs rollback`.
+// newerSnapshots lists every snapshot and bookmark of dataset (bulwark's
+// or not) created after id. It compares creation transaction groups,
+// which are strictly ordered, unlike the creation property's one-second
+// resolution. A bookmark made of id itself shares id's createtxg (as
+// replication tools such as zrepl and syncoid create) and is not newer.
+// It errors when id is not among the dataset's snapshots, so a stale or
+// mistyped id never reaches `zfs rollback`, and on any line it cannot
+// parse.
 func (z *ZFSBackend) newerSnapshots(ctx context.Context, dataset, id string) ([]string, error) {
 	out, err := z.Runner.Run(ctx, "zfs", "list", "-H", "-p", "-d", "1",
-		"-t", "snapshot,bookmark", "-o", "name", "-s", "createtxg", dataset)
+		"-t", "snapshot,bookmark", "-o", "name,createtxg", "-s", "createtxg", dataset)
 	if err != nil {
 		return nil, fmt.Errorf("list snapshots of %s: %w", dataset, err)
 	}
-	var newer []string
+	type entry struct {
+		name string
+		txg  uint64
+	}
+	var entries []entry
+	var target uint64
 	found := false
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
-		name := strings.TrimSpace(sc.Text())
-		if name == "" {
+		line := strings.TrimSpace(sc.Text())
+		if line == "" {
 			continue
 		}
-		if found {
-			newer = append(newer, name)
-			continue
+		fields := strings.Split(line, "\t")
+		if len(fields) != 2 {
+			return nil, fmt.Errorf("unexpected zfs list line %q", line)
 		}
-		if name == id {
-			found = true
+		txg, err := strconv.ParseUint(strings.TrimSpace(fields[1]), 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("parse createtxg of %s: %w", fields[0], err)
 		}
+		if fields[0] == id {
+			target, found = txg, true
+		}
+		entries = append(entries, entry{fields[0], txg})
 	}
 	if err := sc.Err(); err != nil {
 		return nil, fmt.Errorf("read snapshot list of %s: %w", dataset, err)
@@ -130,7 +144,23 @@ func (z *ZFSBackend) newerSnapshots(ctx context.Context, dataset, id string) ([]
 	if !found {
 		return nil, fmt.Errorf("snapshot %s not found on %s", id, dataset)
 	}
+	var newer []string
+	for _, e := range entries {
+		if e.txg > target {
+			newer = append(newer, e.name)
+		}
+	}
 	return newer, nil
+}
+
+// summarizeNames lists at most five names and counts the rest, so an
+// error about a dataset with hundreds of periodic snapshots stays short.
+func summarizeNames(names []string) string {
+	const max = 5
+	if len(names) <= max {
+		return strings.Join(names, ", ")
+	}
+	return fmt.Sprintf("%s and %d more", strings.Join(names[:max], ", "), len(names)-max)
 }
 
 // Destroy runs `zfs destroy <id>`. We deliberately omit -R so we never

@@ -30,10 +30,18 @@ func bindInspect(id, name, bind string) *docker.ContainerInspect {
 	return ci
 }
 
+// namedBackend reports a real backend name so auto-infer accepts it.
+type namedBackend struct {
+	*fakeSnapshotBackend
+	name string
+}
+
+func (n namedBackend) Name() string { return n.name }
+
 func autoInferUpdater(d DockerClient, snap *fakeSnapshotBackend) *Updater {
 	return &Updater{
 		Docker:    d,
-		Snapshots: snap,
+		Snapshots: namedBackend{snap, "zfs"},
 		MountTable: detect.NewMountTable([]detect.Mount{
 			{Source: "tank/apps", MountPoint: "/mnt/tank/apps", FSType: "zfs"},
 			{Source: "tank/apps/db", MountPoint: "/mnt/tank/apps/db", FSType: "zfs"},
@@ -114,6 +122,13 @@ func TestAutoInfer_FailsClosed(t *testing.T) {
 			snap := &fakeSnapshotBackend{}
 			return autoInferUpdater(fd, snap), fd, snap
 		},
+		"backend without auto-infer": func() (*Updater, *fakeDocker, *fakeSnapshotBackend) {
+			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")}}
+			snap := &fakeSnapshotBackend{}
+			u := autoInferUpdater(&listingDocker{fakeDocker: fd}, snap)
+			u.Snapshots = namedBackend{snap, "restic"}
+			return u, fd, snap
+		},
 		"list error": func() (*Updater, *fakeDocker, *fakeSnapshotBackend) {
 			fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr")}}
 			snap := &fakeSnapshotBackend{}
@@ -153,8 +168,8 @@ func TestZFSNewerForeignSnapshot_BlocksRollback(t *testing.T) {
 	z := snapshot.NewZFS(r)
 	z.Now = func() time.Time { return time.Date(2026, 5, 1, 0, 0, 0, 0, time.UTC) }
 	id := "tank/apps@bulwark-sonarr-20260501T000000Z"
-	r.On("zfs list -H -p -d 1 -t snapshot,bookmark -o name -s createtxg tank/apps",
-		[]byte(id+"\ntank/apps@auto-2026-05-01_00-00\n"), nil)
+	r.On("zfs list -H -p -d 1 -t snapshot,bookmark -o name,createtxg -s createtxg tank/apps",
+		[]byte(id+"\t10\ntank/apps@auto-2026-05-01_00-00\t11\n"), nil)
 	u := &Updater{
 		Docker:         fd,
 		Snapshots:      z,

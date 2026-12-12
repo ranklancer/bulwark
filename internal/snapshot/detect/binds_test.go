@@ -25,7 +25,7 @@ func TestParseHostConfigBinds(t *testing.T) {
 	}
 	want := []BindMount{
 		{Source: "/srv/sonarr/config", Destination: "/config"},
-		{Source: "/srv/sonarr/media", Destination: "/media"},
+		{Source: "/srv/sonarr/media", Destination: "/media", ReadOnly: true},
 		{Source: "/srv/sonarr/backups", Destination: "/backups"},
 	}
 	for i, w := range want {

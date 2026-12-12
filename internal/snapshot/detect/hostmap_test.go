@@ -124,7 +124,7 @@ func TestParseHostConfigBinds_IncludesBindTypeMounts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	want := []BindMount{{"/srv/a", "/a"}, {"/srv/b", "/b"}}
+	want := []BindMount{{Source: "/srv/a", Destination: "/a"}, {Source: "/srv/b", Destination: "/b"}}
 	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
 		t.Fatalf("got %+v, want %+v", got, want)
 	}
@@ -145,7 +145,7 @@ func TestResolveTarget_SharedDatasetRefuses(t *testing.T) {
 		"radarr": {{Source: "/mnt/tank/apps/radarr", Destination: "/config"}},
 		"db":     {{Source: "/mnt/tank/apps/db/data", Destination: "/var/lib/db"}},
 	}
-	_, err := ResolveTarget(self, others, zfsTable())
+	_, err := ResolveTarget(self, others, zfsTable(), "zfs")
 	if !errors.Is(err, ErrSharedTarget) {
 		t.Fatalf("err = %v, want ErrSharedTarget", err)
 	}
@@ -157,21 +157,22 @@ func TestResolveTarget_SharedDatasetRefuses(t *testing.T) {
 func TestResolveTarget_ExclusiveDatasetOK(t *testing.T) {
 	self := []BindMount{{Source: "/mnt/tank/apps/db/data"}}
 	others := map[string][]BindMount{
-		"radarr": {{Source: "/mnt/tank/apps/radarr"}}, // parent dataset: separate
-		"web":    {{Source: "/srv/www"}},              // not on a snapshot fs
+		"radarr":  {{Source: "/mnt/tank/apps/radarr"}},     // sibling in the parent dataset: separate
+		"web":     {{Source: "/srv/www"}},                  // not on a snapshot fs
+		"monitor": {{Source: "/mnt/tank", ReadOnly: true}}, // read-only ancestor: observer only
 	}
-	got, err := ResolveTarget(self, others, zfsTable())
+	got, err := ResolveTarget(self, others, zfsTable(), "zfs")
 	if err != nil || got != "tank/apps/db" {
 		t.Fatalf("got %q, %v; want tank/apps/db", got, err)
 	}
 }
 
 func TestResolveTarget_NoTarget(t *testing.T) {
-	_, err := ResolveTarget([]BindMount{{Source: "/srv/x"}}, nil, zfsTable())
-	if !errors.Is(err, ErrNoTarget) || !strings.Contains(err.Error(), "/srv/x") {
-		t.Fatalf("err = %v, want ErrNoTarget naming the bind", err)
+	_, err := ResolveTarget([]BindMount{{Source: "/srv/x"}}, nil, zfsTable(), "")
+	if !errors.Is(err, ErrNoTarget) || strings.Contains(err.Error(), "/srv/x") {
+		t.Fatalf("err = %v, want ErrNoTarget without host paths", err)
 	}
-	if _, err := ResolveTarget(nil, nil, nil); !errors.Is(err, ErrNoTarget) {
+	if _, err := ResolveTarget(nil, nil, nil, ""); !errors.Is(err, ErrNoTarget) {
 		t.Fatalf("nil table: err = %v", err)
 	}
 }
@@ -181,7 +182,7 @@ func TestResolveTarget_BtrfsUnknownUnderTargetIsShared(t *testing.T) {
 	fs := fakeStat{"/mnt/pool": {40, 256}, "/mnt/pool/a": {40, 300}}
 	tbl := &MountTable{all: []Mount{{Source: "/dev/sdb", MountPoint: "/mnt/pool", FSType: "btrfs"}}, stat: fs.stat}
 	_, err := ResolveTarget([]BindMount{{Source: "/mnt/pool/a"}},
-		map[string][]BindMount{"other": {{Source: "/mnt/pool/not-visible"}}}, tbl)
+		map[string][]BindMount{"other": {{Source: "/mnt/pool/not-visible"}}}, tbl, "btrfs")
 	if !errors.Is(err, ErrSharedTarget) {
 		t.Fatalf("err = %v, want ErrSharedTarget", err)
 	}
@@ -193,5 +194,93 @@ func TestStatDevIno(t *testing.T) {
 	}
 	if _, _, err := statDevIno("/nonexistent/bulwark/path"); err == nil {
 		t.Fatal("want error for a missing path")
+	}
+}
+
+func rootZFSTable() *MountTable {
+	return &MountTable{all: []Mount{
+		{Source: "tank/apps/db", MountPoint: "/mnt/tank/apps/db", FSType: "zfs"},
+		{Source: "tank/apps", MountPoint: "/mnt/tank/apps", FSType: "zfs"},
+		{Source: "rpool/ROOT/os", MountPoint: "/", FSType: "zfs"},
+	}}
+}
+
+// A root-on-ZFS host: /etc/localtime and the Docker socket live on the OS
+// root dataset. They must never become the target, and the data bind
+// listed after them must.
+func TestResolveTarget_RootDatasetNeverChosen(t *testing.T) {
+	self := []BindMount{
+		{Source: "/etc/localtime", ReadOnly: true},
+		{Source: "/var/run/docker.sock"},
+		{Source: "/mnt/tank/apps/db/data"},
+	}
+	others := map[string][]BindMount{"clock": {{Source: "/etc/localtime", ReadOnly: true}}}
+	got, err := ResolveTarget(self, others, rootZFSTable(), "zfs")
+	if err != nil || got != "tank/apps/db" {
+		t.Fatalf("got %q, %v; want tank/apps/db", got, err)
+	}
+	if _, err := ResolveTarget([]BindMount{{Source: "/var/lib/x"}}, nil, rootZFSTable(), "zfs"); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("root-only binds: err = %v, want ErrNoTarget", err)
+	}
+}
+
+func TestResolveTarget_ReadOnlyBindsDoNotChoose(t *testing.T) {
+	self := []BindMount{{Source: "/mnt/tank/apps/media", ReadOnly: true}, {Source: "/mnt/tank/apps/db/data"}}
+	got, err := ResolveTarget(self, nil, zfsTable(), "zfs")
+	if err != nil || got != "tank/apps/db" {
+		t.Fatalf("got %q, %v; want tank/apps/db", got, err)
+	}
+}
+
+func TestResolveTarget_TwoDatasetsIsAmbiguous(t *testing.T) {
+	self := []BindMount{{Source: "/mnt/tank/apps/conf"}, {Source: "/mnt/tank/apps/db/data"}}
+	if _, err := ResolveTarget(self, nil, zfsTable(), "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Fatalf("err = %v, want ErrAmbiguousTarget", err)
+	}
+	// Two binds into the same dataset are fine.
+	self = []BindMount{{Source: "/mnt/tank/apps/db/a"}, {Source: "/mnt/tank/apps/db/b"}}
+	if got, err := ResolveTarget(self, nil, zfsTable(), "zfs"); err != nil || got != "tank/apps/db" {
+		t.Fatalf("got %q, %v", got, err)
+	}
+}
+
+// Docker binds are recursive: a container binding the parent directory
+// writable sees the restored dataset's files.
+func TestResolveTarget_WritableAncestorBindIsShared(t *testing.T) {
+	self := []BindMount{{Source: "/mnt/tank/apps/db/data"}}
+	others := map[string][]BindMount{"filebrowser": {{Source: "/mnt/tank/apps"}}}
+	if _, err := ResolveTarget(self, others, zfsTable(), "zfs"); !errors.Is(err, ErrSharedTarget) {
+		t.Fatalf("err = %v, want ErrSharedTarget", err)
+	}
+}
+
+func TestResolveTarget_BackendFilesystemFilter(t *testing.T) {
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db"}}, nil, zfsTable(), "btrfs"); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("zfs path with btrfs backend: err = %v, want ErrNoTarget", err)
+	}
+}
+
+func TestParseBindEntry_ReadOnly(t *testing.T) {
+	for entry, want := range map[string]bool{"/a:/a:ro": true, "/a:/a:rw,Z": false, "/a:/a:Z,ro": true, "/a:/a": false} {
+		b, ok := parseBindEntry(entry)
+		if !ok || b.ReadOnly != want {
+			t.Errorf("%s: ReadOnly = %v ok=%v, want %v", entry, b.ReadOnly, ok, want)
+		}
+	}
+}
+
+// A dataset with mountpoint=legacy keeps its /proc/mounts row when the
+// zfs tool answers, so a bind into it is not attributed to its parent.
+func TestLoadMountTable_LegacyDatasetKept(t *testing.T) {
+	probe := fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte(
+		"tank/docker/db /mnt/tank/docker/db zfs rw 0 0\ntank/docker /stale zfs rw 0 0\n")}}
+	r := snapshot.NewFakeRunner()
+	r.On(zfsListCmd, []byte("tank/docker\t/mnt/tank/docker\tyes\ntank/docker/db\tlegacy\tyes\n"), nil)
+	tbl, _ := loadMountTable(context.Background(), probe, r)
+	if m, ok := tbl.FindContaining("/mnt/tank/docker/db/x"); !ok || m.Source != "tank/docker/db" {
+		t.Fatalf("legacy child -> %+v %v, want tank/docker/db", m, ok)
+	}
+	if _, ok := tbl.FindContaining("/stale/x"); ok {
+		t.Fatal("non-legacy /proc row must still be dropped")
 	}
 }
