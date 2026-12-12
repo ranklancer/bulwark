@@ -16,6 +16,11 @@ import (
 // FileName is the basename of the on-disk encrypted blob.
 const FileName = "config.enc"
 
+// LockFileName is the basename of the lock file that serialises writers
+// across processes: the daemon (dashboard edits) and the CLI ("bulwark
+// labels trust") both write the same store.
+const LockFileName = "config.lock"
+
 // dataVersion is the schema version of the stored JSON. Bumped when a
 // migration is required; readers tolerant of older versions migrate on
 // load, then re-persist at the current version.
@@ -28,12 +33,18 @@ type Data struct {
 	Notifiers  []NotifierEntry              `json:"notifiers,omitempty"`
 	Settings   SettingsOverride             `json:"settings,omitempty"`
 	Containers map[string]ContainerOverride `json:"containers,omitempty"`
+	// TrustedLabels is the operator's record of trust labels, by container
+	// name then label key (see TrustedLabel). A store written before this
+	// field existed has none, so no trust label is honoured until the
+	// operator records it.
+	TrustedLabels map[string]map[string]TrustedLabel `json:"trusted_labels,omitempty"`
 }
 
 // Store is a thread-safe, AES-GCM-encrypted JSON file store.
 type Store struct {
-	path string
-	aead cipher.AEAD
+	path     string
+	lockPath string
+	aead     cipher.AEAD
 
 	mu   sync.RWMutex
 	data Data
@@ -63,9 +74,18 @@ func Open(dataDir string) (*Store, error) {
 	if err != nil {
 		return nil, fmt.Errorf("configstore: build gcm: %w", err)
 	}
-	s := &Store{path: filepath.Join(dataDir, FileName), aead: aead, data: Data{Version: dataVersion}}
-	if err := s.load(); err != nil {
+	s := &Store{
+		path:     filepath.Join(dataDir, FileName),
+		lockPath: filepath.Join(dataDir, LockFileName),
+		aead:     aead,
+		data:     Data{Version: dataVersion},
+	}
+	d, found, err := s.readDisk()
+	if err != nil {
 		return nil, err
+	}
+	if found {
+		s.data = d
 	}
 	return s, nil
 }
@@ -100,40 +120,63 @@ func (s *Store) FindNotifier(id string) (NotifierEntry, bool) {
 	return NotifierEntry{}, false
 }
 
-// load reads and decrypts the on-disk blob into s.data. A missing file is
-// treated as "empty store" (not an error). Any decrypt failure is
-// surfaced unchanged — the operator likely lost the key file and needs
-// to recover from backup.
-func (s *Store) load() error {
+// readDisk reads and decrypts the on-disk blob. found is false (with no
+// error) when the file does not exist yet. Any decrypt failure is surfaced
+// unchanged: the operator likely lost the key file and needs to recover
+// from backup.
+func (s *Store) readDisk() (d Data, found bool, err error) {
 	raw, err := os.ReadFile(s.path)
 	if err != nil {
 		if errors.Is(err, os.ErrNotExist) {
-			return nil
+			return Data{}, false, nil
 		}
-		return fmt.Errorf("configstore: read %s: %w", s.path, err)
+		return Data{}, false, fmt.Errorf("configstore: read %s: %w", s.path, err)
 	}
 	if len(raw) < s.aead.NonceSize() {
-		return fmt.Errorf("configstore: %s is shorter than the GCM nonce — file is truncated or corrupt", s.path)
+		return Data{}, false, fmt.Errorf("configstore: %s is shorter than the GCM nonce — file is truncated or corrupt", s.path)
 	}
 	nonce := raw[:s.aead.NonceSize()]
 	ciphertext := raw[s.aead.NonceSize():]
 	plain, err := s.aead.Open(nil, nonce, ciphertext, nil)
 	if err != nil {
-		return fmt.Errorf("configstore: decrypt %s (wrong key, or file corrupted): %w", s.path, err)
+		return Data{}, false, fmt.Errorf("configstore: decrypt %s (wrong key, or file corrupted): %w", s.path, err)
 	}
-	var d Data
 	if err := json.Unmarshal(plain, &d); err != nil {
-		return fmt.Errorf("configstore: decode %s: %w", s.path, err)
+		return Data{}, false, fmt.Errorf("configstore: decode %s: %w", s.path, err)
 	}
 	if d.Version == 0 {
 		d.Version = dataVersion
 	}
-	s.data = d
+	return d, true, nil
+}
+
+// Reload re-reads the store from disk, picking up writes made by another
+// process (the "bulwark labels" CLI writes trust-label records while the
+// daemon runs). When the file does not exist the in-memory state is kept.
+// On error the in-memory state is left unchanged and the error returned;
+// callers that make trust decisions must then treat the record as
+// unavailable (fail closed), not keep using a possibly revoked one.
+func (s *Store) Reload() error {
+	if s == nil {
+		return errors.New("configstore: nil store")
+	}
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	d, found, err := s.readDisk()
+	if err != nil {
+		return err
+	}
+	if found {
+		s.data = d
+	}
 	return nil
 }
 
 // Save persists the current in-memory data to disk, atomically (tmp file
 // + rename) and encrypted under the AEAD key.
+//
+// Save writes the in-memory state as it is, without merging writes another
+// process made since this Store last read the file. Prefer Mutate.
 func (s *Store) Save() error {
 	s.mu.RLock()
 	plain, err := json.Marshal(s.data)
@@ -151,12 +194,28 @@ func (s *Store) Save() error {
 
 // Mutate runs fn under the write lock, passing a pointer to the live Data
 // so callers can append/edit/remove entries. If fn returns an error,
-// nothing is persisted and the in-memory state is left unchanged. On
-// success the new state is encrypted and saved atomically, then a fresh
+// nothing is persisted and the in-memory state is left as it was on disk.
+// On success the new state is encrypted and saved atomically, then a fresh
 // snapshot is returned.
+//
+// Mutate holds an exclusive lock on <dataDir>/config.lock and re-reads the
+// file before calling fn, so a write another process made in between (a
+// trust-label record or revocation from the CLI) is kept, not overwritten
+// by this process's older in-memory copy.
 func (s *Store) Mutate(fn func(*Data) error) (Data, error) {
 	s.mu.Lock()
 	defer s.mu.Unlock()
+
+	unlock, err := lockFile(s.lockPath)
+	if err != nil {
+		return Data{}, err
+	}
+	defer unlock()
+	if d, found, err := s.readDisk(); err != nil {
+		return Data{}, err
+	} else if found {
+		s.data = d
+	}
 
 	working := s.data.clone()
 	if err := fn(&working); err != nil {
@@ -195,6 +254,7 @@ func (d Data) clone() Data {
 			out.Containers[k] = v
 		}
 	}
+	out.TrustedLabels = cloneTrusted(d.TrustedLabels)
 	return out
 }
 

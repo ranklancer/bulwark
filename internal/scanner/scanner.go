@@ -62,6 +62,13 @@ type Scanner struct {
 	// Logger receives one Warn per container per scan for unusable bulwark.*
 	// labels. Optional; defaults to slog.Default().
 	Logger *slog.Logger
+
+	// TrustedLabels returns the operator's record of trust labels for a
+	// container name (configstore.Store.TrustedLabels). A trust label
+	// (docker.IsTrustLabel) is honoured only while its value matches this
+	// record. nil means nothing is recorded: every trust label is ignored
+	// and the container held (fail closed).
+	TrustedLabels func(name string) map[string]string
 }
 
 // Result is the per-container outcome of a scan.
@@ -159,7 +166,8 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	// labels its publisher baked in are dropped before anything reads them.
 	// Every downstream consumer (opt-out, risk, hooks, snapshot, the verify
 	// gate's break-glass) reads r.Container.Labels, so they only ever see
-	// operator-set values.
+	// operator-set values. A trust label must then also match the operator's
+	// record (TrustedLabels) below.
 	var insp *docker.ImageInspect
 	if c.ImageID != "" {
 		if got, err := s.Docker.InspectImage(ctx, c.ImageID); err == nil {
@@ -194,6 +202,19 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 			}
 			c.Labels = kept
 		}
+	}
+	// Label provenance (U10l): a trust label that survived the image check
+	// may still have been copied from an EARLIER image by another tool, so
+	// it is honoured only when it matches the operator's record.
+	var recorded map[string]string
+	if s.TrustedLabels != nil {
+		recorded = s.TrustedLabels(c.Name)
+	}
+	if rec := docker.RecordedLabels(c.Labels, recorded); len(rec.Removed) > 0 {
+		c.Labels = rec.Labels
+		labelSourceProblems = append(labelSourceProblems, rec.Problems...)
+		s.logger().Warn("scan: ignoring trust label(s) not recorded as operator-set; record them with \"bulwark labels trust\"",
+			"container", c.Name, "labels", strings.Join(rec.Removed, ","))
 	}
 	r := Result{Container: c, ImageBakedLabels: imageBaked}
 

@@ -387,15 +387,16 @@ Flags:`)
 			}
 		}
 		scn := &scanner.Scanner{
-			Logger:       logger,
-			Docker:       dockerClient,
-			Registry:     regClient,
-			Notes:        notesFetcher,
-			Classifier:   classifier.New(effectiveClassifier),
-			Config:       effective,
-			Concurrency:  *concurrency,
-			CVE:          cveSource,
-			CVEThreshold: cveThreshold,
+			Logger:        logger,
+			Docker:        dockerClient,
+			Registry:      regClient,
+			Notes:         notesFetcher,
+			Classifier:    classifier.New(effectiveClassifier),
+			Config:        effective,
+			Concurrency:   *concurrency,
+			CVE:           cveSource,
+			CVEThreshold:  cveThreshold,
+			TrustedLabels: daemonTrustedLabels(configStore, logger),
 		}
 		// snapshotOverrides lets the apply pipeline read per-container
 		// UI overrides from the configstore. A nil configstore yields
