@@ -35,8 +35,7 @@ func TestLoadMountTable_ZFSFromToolUsesHostMountpoints(t *testing.T) {
 	r := snapshot.NewFakeRunner()
 	r.On(zfsListCmd, []byte(
 		"tank\t/mnt/tank\tyes\ton\n"+
-			// mounted reads "no" from inside a container; canmount=on keeps it.
-			"tank/apps\t/mnt/tank/apps\tno\ton\n"+
+			"tank/apps\t/mnt/tank/apps\tyes\ton\n"+
 			"tank/apps/my app\t/mnt/tank/apps/my app\tyes\ton\n"+
 			"tank/legacy\tlegacy\tyes\ton\n"+
 			"tank/off\t/mnt/tank/off\tno\toff\n"), nil)
@@ -388,7 +387,7 @@ func TestLoadMountTable_ContainerisedOSPoolExcluded(t *testing.T) {
 			"boot-pool/ROOT/25.10\tlegacy\tno\tnoauto\n"+
 			"boot-pool/ROOT/25.10/var\t/var\tyes\ton\n"+
 			"boot-pool/.system\t/var/db/system\tyes\ton\n"+
-			"tank/apps/x\t/mnt/tank/apps/x\tno\ton\n"), nil)
+			"tank/apps/x\t/mnt/tank/apps/x\tyes\ton\n"), nil)
 	tbl, err := loadMountTable(context.Background(), probe, r)
 	if err != nil {
 		t.Fatal(err)
@@ -402,9 +401,38 @@ func TestLoadMountTable_ContainerisedOSPoolExcluded(t *testing.T) {
 	}
 	// Root-on-ZFS with a "/" mountpoint marks its pool too.
 	r2 := snapshot.NewFakeRunner()
-	r2.On(zfsListCmd, []byte("rpool/os\t/\tno\ton\nrpool/data\t/srv\tno\ton\n"), nil)
+	r2.On(zfsListCmd, []byte("rpool/os\t/\tno\ton\nrpool/data\t/srv\tyes\ton\n"), nil)
 	tbl2, _ := loadMountTable(context.Background(), probe, r2)
 	if _, err := ResolveTarget([]BindMount{{Source: "/srv/app"}}, nil, tbl2, "zfs"); !errors.Is(err, ErrNoTarget) {
 		t.Fatalf("rpool data: err = %v, want ErrNoTarget", err)
+	}
+}
+
+// A dataset whose mount bulwark cannot confirm (locked encryption key on
+// the host, or mounted on the host after bulwark started and not
+// propagated into its container) must not let a bind under it resolve to
+// the parent dataset.
+func TestLoadMountTable_UnconfirmedChildRefuses(t *testing.T) {
+	r := snapshot.NewFakeRunner()
+	r.On(zfsListCmd, []byte(
+		"tank\t/mnt/tank\tyes\ton\n"+
+			"tank/enc\t/mnt/tank/enc\tno\ton\n"+
+			"tank/new\t/mnt/tank/new\tno\tnoauto\n"+
+			"tank/off\t/mnt/tank/off\tno\toff\n"+
+			"tank/a\t/mnt/tank/dup\tyes\ton\n"+
+			"tank/b\t/mnt/tank/dup\tyes\ton\n"), nil)
+	tbl, _ := loadMountTable(context.Background(), fstest.MapFS{}, r)
+	for _, p := range []string{"/mnt/tank/enc/app", "/mnt/tank/new/app", "/mnt/tank/dup/app"} {
+		if got, err := ResolveTarget([]BindMount{{Source: p}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+			t.Errorf("%s: got %q, %v; want ErrAmbiguousTarget", p, got, err)
+		}
+	}
+	// canmount=off: the path belongs to the parent.
+	if got, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/off/app"}}, nil, tbl, "zfs"); err != nil || got != "tank" {
+		t.Errorf("canmount=off child: got %q, %v; want tank", got, err)
+	}
+	// A writable bind of the parent that contains an unconfirmed child.
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Errorf("parent bind over unconfirmed child: err = %v", err)
 	}
 }

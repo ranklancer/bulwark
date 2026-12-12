@@ -57,6 +57,8 @@ type MountTable struct {
 	// osPools holds ZFS pools that carry the operating system (see
 	// zfsListing); no dataset in them is ever a snapshot target.
 	osPools map[string]bool
+	// unconfirmed: see zfsListing.
+	unconfirmed []Mount
 	// reload rebuilds the table from the host; nil for tables built by
 	// NewMountTable.
 	reload func(ctx context.Context) (*MountTable, error)
@@ -107,7 +109,7 @@ func loadMountTable(ctx context.Context, probeFS fs.FS, r snapshot.Runner) (*Mou
 		tbl.zfsUnverified = true
 		return tbl, nil
 	}
-	tbl.legacy, tbl.osPools = listing.legacy, listing.osPools
+	tbl.legacy, tbl.osPools, tbl.unconfirmed = listing.legacy, listing.osPools, listing.unconfirmed
 	legacy, zfsMounts := listing.legacy, listing.mounts
 	// The zfs tool answered: its host mountpoints replace whatever ZFS
 	// rows bulwark's own namespace showed, except for datasets with
@@ -172,19 +174,27 @@ type zfsListing struct {
 	// Ubuntu root-on-ZFS, where the root itself is often legacy-mounted
 	// and so invisible from inside a container).
 	osPools map[string]bool
+	// unconfirmed holds datasets that may be mounted on the host but
+	// whose mount bulwark cannot confirm (see listZFSMounts).
+	unconfirmed []Mount
 }
 
-// listZFSMounts lists the host's ZFS filesystems. A dataset is a row
-// when it has a real mountpoint and is mounted, or has canmount=on:
-// libzfs reads "mounted" from the caller's own mount namespace, so inside
-// a container it says "no" for host-mounted datasets, while canmount=on
-// datasets are mounted on the host at boot. "none" and "-" are skipped.
+// listZFSMounts lists the host's ZFS filesystems. A dataset with a real
+// mountpoint is a row only when `mounted` says yes. libzfs answers that
+// from bulwark's own mount namespace, so inside a container a dataset the
+// host mounted after bulwark started (bind propagation is private by
+// default) or a locked encrypted dataset reads "no"; such datasets (and
+// any mountpoint claimed by two mounted datasets) go to unconfirmed, and
+// a bind under one is refused rather than attributed to the parent
+// dataset. canmount=off datasets are never mounted, so their paths belong
+// to the parent and they are skipped. "none" and "-" are skipped.
 func listZFSMounts(ctx context.Context, r snapshot.Runner) (zfsListing, bool) {
 	out, err := r.Run(ctx, "zfs", "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted,canmount")
 	if err != nil {
 		return zfsListing{}, false
 	}
 	l := zfsListing{legacy: map[string]bool{}, osPools: map[string]bool{}}
+	byPath := map[string][]Mount{}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
 		// -H separates fields with a single tab; mountpoints may hold spaces.
@@ -200,16 +210,25 @@ func listZFSMounts(ctx context.Context, r snapshot.Runner) (zfsListing, bool) {
 			l.legacy[name] = true
 			continue
 		}
-		if mounted != "yes" && canmount != "on" {
+		if !strings.HasPrefix(mp, "/") || canmount == "off" {
 			continue
 		}
-		if !strings.HasPrefix(mp, "/") {
+		m := Mount{Source: name, MountPoint: filepath.Clean(mp), FSType: "zfs"}
+		if mounted != "yes" {
+			l.unconfirmed = append(l.unconfirmed, m)
 			continue
 		}
-		l.mounts = append(l.mounts, Mount{Source: name, MountPoint: filepath.Clean(mp), FSType: "zfs"})
+		byPath[m.MountPoint] = append(byPath[m.MountPoint], m)
 	}
 	if sc.Err() != nil {
 		return zfsListing{}, false
+	}
+	for _, ms := range byPath {
+		if len(ms) == 1 {
+			l.mounts = append(l.mounts, ms[0])
+		} else {
+			l.unconfirmed = append(l.unconfirmed, ms...)
+		}
 	}
 	return l, true
 }

@@ -142,6 +142,14 @@ func (t *MountTable) resolveBind(source, fsType string) (r resolved, found bool)
 	if !ok || t.onRootFilesystem(m) || (fsType != "" && m.FSType != fsType) {
 		return resolved{}, false
 	}
+	// A dataset bulwark cannot confirm as mounted sits between the bind
+	// and the matched mount: the data may live in either. Unknown.
+	clean := filepath.Clean(source)
+	for _, u := range t.unconfirmed {
+		if pathContains(u.MountPoint, clean) && len(u.MountPoint) > len(m.MountPoint) {
+			return resolved{}, true
+		}
+	}
 	tgt := t.InferSnapshotTarget(m, source)
 	if tgt == "" {
 		return resolved{}, true
@@ -190,7 +198,7 @@ func poolOf(dataset string) string {
 // the target would not cover everything the container writes.
 func (t *MountTable) coversOtherFilesystem(src string, target resolved, fsType string) bool {
 	src = filepath.Clean(src)
-	for _, m := range t.all {
+	for _, m := range append(append([]Mount(nil), t.all...), t.unconfirmed...) {
 		if m.MountPoint != src && pathContains(src, m.MountPoint) && !t.onRootFilesystem(m) {
 			return true
 		}
