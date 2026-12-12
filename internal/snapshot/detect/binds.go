@@ -153,12 +153,16 @@ func (t *MountTable) resolveBind(source, fsType string) (r resolved, found bool)
 }
 
 // onRootFilesystem reports whether m belongs to the filesystem that holds
-// "/": for ZFS, any dataset in the root's pool (TrueNAS SCALE and
+// "/": for ZFS, any dataset in a pool the zfs tool marked as an OS pool or
+// in the pool of a "/" row (TrueNAS SCALE and
 // root-on-ZFS distributions split the OS into child datasets such as
 // .../var, which holds the Docker socket); for Btrfs, any mount of the
 // root's device. OS data is never a snapshot target.
 func (t *MountTable) onRootFilesystem(m Mount) bool {
 	if m.MountPoint == "/" {
+		return true
+	}
+	if m.FSType == "zfs" && t.osPools[poolOf(m.Source)] {
 		return true
 	}
 	for _, r := range t.all {

@@ -191,3 +191,44 @@ func TestZFSNewerForeignSnapshot_BlocksRollback(t *testing.T) {
 		}
 	}
 }
+
+// sharerAfterPull starts a second container on the same dataset once the
+// image pull has happened.
+type sharerAfterPull struct {
+	*listingDocker
+	late docker.Container
+}
+
+func (s *sharerAfterPull) ListContainers(ctx context.Context, all bool) ([]docker.Container, error) {
+	for _, op := range s.ops {
+		if strings.HasPrefix(op, "pull") {
+			return append(append([]docker.Container(nil), s.running...), s.late), nil
+		}
+	}
+	return s.running, nil
+}
+
+func TestAutoInfer_RecheckBeforeSnapshot(t *testing.T) {
+	fd := &fakeDocker{containers: map[string]*docker.ContainerInspect{
+		"s-id": bindInspect("s-id", "sonarr", "/mnt/tank/apps/sonarr"),
+		"r-id": bindInspect("r-id", "radarr", "/mnt/tank/apps/radarr"),
+	}}
+	ld := &sharerAfterPull{
+		listingDocker: &listingDocker{fakeDocker: fd, running: []docker.Container{{ID: "s-id", Name: "sonarr"}}},
+		late:          docker.Container{ID: "r-id", Name: "radarr"},
+	}
+	snap := &fakeSnapshotBackend{}
+	res := autoInferUpdater(ld, snap).ApplyWithOptions(context.Background(), "s-id", "example.com/sonarr:1.1",
+		ApplyOptions{SnapshotAutoInfer: true})
+	if !errors.Is(res.Err, detect.ErrSharedTarget) {
+		t.Fatalf("err = %v, want ErrSharedTarget on re-check", res.Err)
+	}
+	if len(snap.snapshots) != 0 {
+		t.Fatalf("snapshot taken: %v", snap.snapshots)
+	}
+	for _, op := range fd.ops {
+		if strings.HasPrefix(op, "stop") || strings.HasPrefix(op, "rename") {
+			t.Fatalf("container mutated: %v", fd.ops)
+		}
+	}
+}

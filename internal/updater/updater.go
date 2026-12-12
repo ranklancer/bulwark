@@ -246,6 +246,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
+	autoInferred := false
 	// --- 1.45. Auto-infer SnapshotTarget when the operator opted in via
 	// the bulwark.snapshot.auto label and didn't supply an explicit
 	// dataset. A miss or a refusal (shared dataset, no mount table)
@@ -267,6 +268,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 			return res
 		}
 		opts.SnapshotTarget = target
+		autoInferred = true
 		logger.Info("updater: snapshot auto-infer matched",
 			"container", originalName, "target", target)
 	}
@@ -299,6 +301,20 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// stopping the container, so the snapshot captures a quiescent-as-
 	// possible state of the volume. (We can't quiesce running data without
 	// stopping the container; this is a best-effort point-in-time copy.)
+	// An auto-inferred target is checked again here: a container that
+	// started during the pull may now share the dataset.
+	if autoInferred {
+		again, err := u.inferSnapshotTarget(ctx, insp)
+		if err != nil || again != opts.SnapshotTarget {
+			if err == nil {
+				err = fmt.Errorf("target changed from %s to %s", opts.SnapshotTarget, again)
+			}
+			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
+			logger.Warn("updater: snapshot auto-infer refused on re-check; update not applied",
+				"container", originalName, "err", err)
+			return res
+		}
+	}
 	if u.Snapshots != nil && opts.SnapshotTarget != "" {
 		label := opts.SnapshotLabel
 		if label == "" {

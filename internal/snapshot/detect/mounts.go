@@ -54,6 +54,9 @@ type MountTable struct {
 	// legacy holds datasets with mountpoint=legacy; a legacy dataset
 	// without a row in all is one whose host mount path is unknown.
 	legacy map[string]bool
+	// osPools holds ZFS pools that carry the operating system (see
+	// zfsListing); no dataset in them is ever a snapshot target.
+	osPools map[string]bool
 	// reload rebuilds the table from the host; nil for tables built by
 	// NewMountTable.
 	reload func(ctx context.Context) (*MountTable, error)
@@ -99,12 +102,13 @@ func loadMountTable(ctx context.Context, probeFS fs.FS, r snapshot.Runner) (*Mou
 		tbl.zfsUnverified = true
 		return tbl, nil
 	}
-	zfsMounts, legacy, ok := listZFSMounts(ctx, r)
+	listing, ok := listZFSMounts(ctx, r)
 	if !ok {
 		tbl.zfsUnverified = true
 		return tbl, nil
 	}
-	tbl.legacy = legacy
+	tbl.legacy, tbl.osPools = listing.legacy, listing.osPools
+	legacy, zfsMounts := listing.legacy, listing.mounts
 	// The zfs tool answered: its host mountpoints replace whatever ZFS
 	// rows bulwark's own namespace showed, except for datasets with
 	// mountpoint=legacy, whose mount path only /proc/mounts knows.
@@ -156,41 +160,58 @@ func loadMountTableFromFS(probeFS fs.FS) (*MountTable, error) {
 	return &MountTable{all: mounts}, nil
 }
 
-// listZFSMounts returns every mounted ZFS filesystem with a real
-// mountpoint, plus the names of datasets with mountpoint=legacy (mounted
-// through fstab, so their path comes from /proc/mounts). "none" and "-"
-// are skipped.
-func listZFSMounts(ctx context.Context, r snapshot.Runner) ([]Mount, map[string]bool, bool) {
-	out, err := r.Run(ctx, "zfs", "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted")
+// zfsListing is what `zfs list` tells bulwark about the host's datasets.
+type zfsListing struct {
+	mounts []Mount
+	// legacy holds datasets with mountpoint=legacy (mounted through
+	// fstab, so their path comes from /proc/mounts).
+	legacy map[string]bool
+	// osPools holds pools that carry the operating system: a dataset
+	// with mountpoint "/" or any dataset under <pool>/ROOT/ (the boot
+	// environment layout of TrueNAS SCALE's boot-pool, Proxmox and
+	// Ubuntu root-on-ZFS, where the root itself is often legacy-mounted
+	// and so invisible from inside a container).
+	osPools map[string]bool
+}
+
+// listZFSMounts lists the host's ZFS filesystems. A dataset is a row
+// when it has a real mountpoint and is mounted, or has canmount=on:
+// libzfs reads "mounted" from the caller's own mount namespace, so inside
+// a container it says "no" for host-mounted datasets, while canmount=on
+// datasets are mounted on the host at boot. "none" and "-" are skipped.
+func listZFSMounts(ctx context.Context, r snapshot.Runner) (zfsListing, bool) {
+	out, err := r.Run(ctx, "zfs", "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted,canmount")
 	if err != nil {
-		return nil, nil, false
+		return zfsListing{}, false
 	}
-	var mounts []Mount
-	legacy := map[string]bool{}
+	l := zfsListing{legacy: map[string]bool{}, osPools: map[string]bool{}}
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	for sc.Scan() {
 		// -H separates fields with a single tab; mountpoints may hold spaces.
 		fields := strings.Split(sc.Text(), "\t")
-		if len(fields) != 3 {
+		if len(fields) != 4 {
 			continue
 		}
-		if fields[1] == "legacy" {
-			legacy[fields[0]] = true
+		name, mp, mounted, canmount := fields[0], fields[1], fields[2], fields[3]
+		if strings.Contains(name, "/ROOT/") || filepath.Clean(mp) == "/" {
+			l.osPools[poolOf(name)] = true
+		}
+		if mp == "legacy" {
+			l.legacy[name] = true
 			continue
 		}
-		if fields[2] != "yes" {
+		if mounted != "yes" && canmount != "on" {
 			continue
 		}
-		mp := fields[1]
 		if !strings.HasPrefix(mp, "/") {
 			continue
 		}
-		mounts = append(mounts, Mount{Source: fields[0], MountPoint: filepath.Clean(mp), FSType: "zfs"})
+		l.mounts = append(l.mounts, Mount{Source: name, MountPoint: filepath.Clean(mp), FSType: "zfs"})
 	}
 	if sc.Err() != nil {
-		return nil, nil, false
+		return zfsListing{}, false
 	}
-	return mounts, legacy, true
+	return l, true
 }
 
 func sortDeepestFirst(mounts []Mount) {

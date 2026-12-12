@@ -12,7 +12,7 @@ import (
 	"github.com/ranklancer/bulwark/internal/snapshot"
 )
 
-const zfsListCmd = "zfs list -H -t filesystem -o name,mountpoint,mounted"
+const zfsListCmd = "zfs list -H -t filesystem -o name,mountpoint,mounted,canmount"
 
 // fakeStat models a Btrfs tree: each path maps to (dev, ino).
 type fakeStat map[string][2]uint64
@@ -34,11 +34,12 @@ func TestLoadMountTable_ZFSFromToolUsesHostMountpoints(t *testing.T) {
 			"/dev/sdc /mnt/btrfs btrfs rw 0 0\n")}}
 	r := snapshot.NewFakeRunner()
 	r.On(zfsListCmd, []byte(
-		"tank\t/mnt/tank\tyes\n"+
-			"tank/apps\t/mnt/tank/apps\tyes\n"+
-			"tank/apps/my app\t/mnt/tank/apps/my app\tyes\n"+
-			"tank/legacy\tlegacy\tyes\n"+
-			"tank/off\t/mnt/tank/off\tno\n"), nil)
+		"tank\t/mnt/tank\tyes\ton\n"+
+			// mounted reads "no" from inside a container; canmount=on keeps it.
+			"tank/apps\t/mnt/tank/apps\tno\ton\n"+
+			"tank/apps/my app\t/mnt/tank/apps/my app\tyes\ton\n"+
+			"tank/legacy\tlegacy\tyes\ton\n"+
+			"tank/off\t/mnt/tank/off\tno\toff\n"), nil)
 	tbl, err := loadMountTable(context.Background(), probe, r)
 	if err != nil {
 		t.Fatal(err)
@@ -52,9 +53,9 @@ func TestLoadMountTable_ZFSFromToolUsesHostMountpoints(t *testing.T) {
 	if _, ok := tbl.FindContaining("/data/sonarr"); ok {
 		t.Error("container-namespace zfs row must be replaced by the tool's host rows")
 	}
-	if _, ok := tbl.FindContaining("/mnt/tank/off/x"); !ok {
-		// unmounted child falls back to its mounted parent tank -> fine
-		t.Error("expected parent dataset match for unmounted child path")
+	if m, ok := tbl.FindContaining("/mnt/tank/off/x"); !ok || m.Source != "tank" {
+		// an unmounted canmount=off child: the path lives on the parent
+		t.Errorf("unmounted child -> %+v %v, want parent tank", m, ok)
 	}
 	if m, ok := tbl.FindContaining("/mnt/btrfs/x"); !ok || m.FSType != "btrfs" {
 		t.Error("btrfs rows from /proc/mounts must be kept")
@@ -275,7 +276,7 @@ func TestLoadMountTable_LegacyDatasetKept(t *testing.T) {
 	probe := fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte(
 		"tank/docker/db /mnt/tank/docker/db zfs rw 0 0\ntank/docker /stale zfs rw 0 0\n")}}
 	r := snapshot.NewFakeRunner()
-	r.On(zfsListCmd, []byte("tank/docker\t/mnt/tank/docker\tyes\ntank/docker/db\tlegacy\tyes\n"), nil)
+	r.On(zfsListCmd, []byte("tank/docker\t/mnt/tank/docker\tyes\ton\ntank/docker/db\tlegacy\tyes\ton\n"), nil)
 	tbl, _ := loadMountTable(context.Background(), probe, r)
 	if m, ok := tbl.FindContaining("/mnt/tank/docker/db/x"); !ok || m.Source != "tank/docker/db" {
 		t.Fatalf("legacy child -> %+v %v, want tank/docker/db", m, ok)
@@ -370,5 +371,40 @@ func TestLoadMountTable_NoZFSToolMarksUnverified(t *testing.T) {
 	tbl, _ := loadMountTable(context.Background(), fstest.MapFS{}, r)
 	if !tbl.zfsUnverified {
 		t.Fatal("want zfsUnverified")
+	}
+}
+
+// Inside a container bulwark's own "/" is overlay and TrueNAS's boot
+// environment is legacy-mounted, so no "/" row exists. The pool is still
+// recognised as the OS pool from its ROOT/ layout, and its datasets that
+// carry a real mountpoint (here /var, bound into bulwark for the socket)
+// are never targets.
+func TestLoadMountTable_ContainerisedOSPoolExcluded(t *testing.T) {
+	probe := fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte("overlay / overlay rw 0 0\n")}}
+	r := snapshot.NewFakeRunner()
+	r.On(zfsListCmd, []byte(
+		"boot-pool\tnone\tno\ton\n"+
+			"boot-pool/ROOT\tnone\tno\ton\n"+
+			"boot-pool/ROOT/25.10\tlegacy\tno\tnoauto\n"+
+			"boot-pool/ROOT/25.10/var\t/var\tyes\ton\n"+
+			"boot-pool/.system\t/var/db/system\tyes\ton\n"+
+			"tank/apps/x\t/mnt/tank/apps/x\tno\ton\n"), nil)
+	tbl, err := loadMountTable(context.Background(), probe, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got, err := ResolveTarget([]BindMount{{Source: "/var/run/docker.sock"}}, nil, tbl, "zfs"); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("socket on boot-pool: got %q, %v; want ErrNoTarget", got, err)
+	}
+	got, err := ResolveTarget([]BindMount{{Source: "/var/run/docker.sock"}, {Source: "/var/db/system/x"}, {Source: "/mnt/tank/apps/x/config"}}, nil, tbl, "zfs")
+	if err != nil || got != "tank/apps/x" {
+		t.Fatalf("got %q, %v; want tank/apps/x", got, err)
+	}
+	// Root-on-ZFS with a "/" mountpoint marks its pool too.
+	r2 := snapshot.NewFakeRunner()
+	r2.On(zfsListCmd, []byte("rpool/os\t/\tno\ton\nrpool/data\t/srv\tno\ton\n"), nil)
+	tbl2, _ := loadMountTable(context.Background(), probe, r2)
+	if _, err := ResolveTarget([]BindMount{{Source: "/srv/app"}}, nil, tbl2, "zfs"); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("rpool data: err = %v, want ErrNoTarget", err)
 	}
 }
