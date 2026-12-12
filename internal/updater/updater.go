@@ -76,6 +76,11 @@ type Updater struct {
 	// container to become healthy. Zero means use the default (60s).
 	HealthTimeout time.Duration
 
+	// HealthThreshold is the number of consecutive healthy polls required
+	// before the new container is declared up (health.threshold). Zero or
+	// one means the first healthy report is enough.
+	HealthThreshold int
+
 	// HealthInterval is the polling cadence for health checks. Defaults
 	// to 2 seconds.
 	HealthInterval time.Duration
@@ -166,6 +171,17 @@ type ApplyOptions struct {
 	// honored consistently with the deploy-time gate. nil == no labels, so no
 	// override is reachable.
 	Labels map[string]string
+
+	// DropLabels are label keys removed from the recreated container's
+	// config: the bulwark.* labels the old image baked in (scanner
+	// Result.ImageBakedLabels). Without this, Docker's merged inspect Config
+	// would carry them forward as explicit labels that no longer match the
+	// new image and so would look operator-set on the next scan.
+	DropLabels []string
+
+	// HealthTimeout, when positive, replaces Updater.HealthTimeout for this
+	// apply only (the bulwark.health.timeout label).
+	HealthTimeout time.Duration
 }
 
 // ApplyWithOptions runs the full update pipeline with the specified options.
@@ -181,6 +197,14 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		hookRunner = hooks.ExecRunner{}
 	}
 	res := Result{NewImage: targetImage}
+
+	// A per-container bulwark.health.timeout that cannot succeed under the
+	// daemon's health interval/threshold/grace would guarantee a rollback
+	// after the pull and recreate. Refuse up front, before any side effect.
+	if err := u.checkHealthTimeoutOverride(opts.HealthTimeout); err != nil {
+		res.Err = err
+		return res
+	}
 
 	// --- 2. Inspect first (we need OldImage for the pre-update hook) ------
 	insp, err := u.Docker.InspectContainer(ctx, containerID)
@@ -247,16 +271,46 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
-	// --- 1.45. Build the create config before touching the container ------
+	// --- 1.44. Build the create config before touching the container ------
 	// The new container's config is the old one minus the old image's
 	// defaults, so it needs only the old image's config. Building it here,
 	// before the pre-update hook, the pull and the stop, means a missing
 	// image or a config we cannot rebuild faithfully aborts with nothing
 	// changed and the old container still running.
 	createCfg, err := u.buildCreateConfig(ctx, insp, targetImage)
+	if err == nil {
+		createCfg, err = docker.WithoutLabels(createCfg, opts.DropLabels)
+	}
 	if err != nil {
 		res.Err = fmt.Errorf("build create config: %w", err)
 		return res
+	}
+
+	autoInferred := false
+	// --- 1.45. Auto-infer SnapshotTarget when the operator opted in via
+	// the bulwark.snapshot.auto label and didn't supply an explicit
+	// dataset. A miss or a refusal (shared dataset, no mount table)
+	// aborts here, before any container change: the operator asked for
+	// a data snapshot, so proceeding without one would be a silent
+	// downgrade. It runs before the pre-update hook and the pull so a
+	// refusal leaves no side effects. With no snapshot backend at all
+	// (an explicit operator opt-out at startup) it only warns.
+	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots == nil {
+		logger.Warn("updater: snapshot auto-infer requested but no snapshot backend is active; updating without a snapshot",
+			"container", originalName)
+	}
+	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots != nil {
+		target, err := u.inferSnapshotTarget(ctx, insp)
+		if err != nil {
+			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
+			logger.Warn("updater: snapshot auto-infer refused; update not applied",
+				"container", originalName, "err", err)
+			return res
+		}
+		opts.SnapshotTarget = target
+		autoInferred = true
+		logger.Info("updater: snapshot auto-infer matched",
+			"container", originalName, "target", target)
 	}
 
 	// --- 1.5. Pre-update hook ----------------------------------------------
@@ -282,34 +336,25 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
-	// --- 2.4. Auto-infer SnapshotTarget when the operator opted in via
-	// the bulwark.snapshot.auto label and didn't supply an explicit
-	// dataset. Walks the container's HostConfig.Binds against the
-	// daemon's mount table; the first bind whose source lives on a
-	// snapshot-capable filesystem (zfs / btrfs) wins. No-op when the
-	// mount table is nil or the container has no bind mounts.
-	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" {
-		if u.MountTable == nil {
-			logger.Warn("updater: snapshot auto-infer requested but no MountTable wired", "container", originalName)
-		} else {
-			binds, err := detect.ParseHostConfigBinds(insp.HostConfig)
-			if err != nil {
-				logger.Warn("updater: snapshot auto-infer: parse binds", "container", originalName, "err", err)
-			} else if target, ok := detect.InferTargetFromBinds(binds, u.MountTable); ok {
-				opts.SnapshotTarget = target
-				logger.Info("updater: snapshot auto-infer matched",
-					"container", originalName, "target", target)
-			} else {
-				logger.Info("updater: snapshot auto-infer: no matching bind on a known fs", "container", originalName)
-			}
-		}
-	}
-
 	// --- 2.5. Take a filesystem snapshot, if configured ---------------------
 	// We do this AFTER inspect (so we know we'll proceed) but BEFORE
 	// stopping the container, so the snapshot captures a quiescent-as-
 	// possible state of the volume. (We can't quiesce running data without
 	// stopping the container; this is a best-effort point-in-time copy.)
+	// An auto-inferred target is checked again here: a container that
+	// started during the pull may now share the dataset.
+	if autoInferred {
+		again, err := u.inferSnapshotTarget(ctx, insp)
+		if err != nil || again != opts.SnapshotTarget {
+			if err == nil {
+				err = fmt.Errorf("target changed from %s to %s", opts.SnapshotTarget, again)
+			}
+			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
+			logger.Warn("updater: snapshot auto-infer refused on re-check; update not applied",
+				"container", originalName, "err", err)
+			return res
+		}
+	}
 	if u.Snapshots != nil && opts.SnapshotTarget != "" {
 		label := opts.SnapshotLabel
 		if label == "" {
@@ -371,7 +416,7 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// per-container value is read from the inspect we already did in
 	// step 2, so there's no extra Docker round-trip.
 	graceOverride, _ := insp.HealthcheckStartPeriod()
-	healthy, finalStatus, healthErr := u.waitForHealthy(ctx, newID, graceOverride)
+	healthy, finalStatus, healthErr := u.waitForHealthyWithTimeout(ctx, newID, graceOverride, opts.HealthTimeout)
 	res.HealthStatus = finalStatus
 	if !healthy {
 		_ = u.rollbackPreserved(ctx, insp.ID, originalName, preservedName, newID, res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
@@ -517,11 +562,48 @@ func (u *Updater) rollbackPreserved(ctx context.Context, oldID, originalName, pr
 // period elapses. This is weaker than a real health check but matches
 // what most homelab containers actually configure.
 func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride time.Duration) (bool, docker.HealthStatus, error) {
+	return u.waitForHealthyWithTimeout(ctx, id, graceOverride, 0)
+}
+
+// checkHealthTimeoutOverride validates a per-apply timeout (the label) against
+// the updater's effective polling settings; 0 (no override) is always fine.
+func (u *Updater) checkHealthTimeoutOverride(timeout time.Duration) error {
+	if timeout <= 0 {
+		return nil
+	}
+	interval := u.HealthInterval
+	if interval <= 0 {
+		interval = 2 * time.Second
+	}
+	threshold := u.HealthThreshold
+	if threshold <= 0 {
+		threshold = 1
+	}
+	grace := u.StartupGrace
+	if grace <= 0 {
+		grace = 5 * time.Second
+	}
+	if need := time.Duration(threshold) * interval; timeout <= need {
+		return fmt.Errorf("bulwark.health.timeout %s is not longer than health.threshold (%d) * health.interval (%s) = %s; refusing to update (it would always roll back)", timeout, threshold, interval, need)
+	}
+	if timeout <= grace {
+		return fmt.Errorf("bulwark.health.timeout %s is not longer than the startup grace %s; refusing to update (it would always roll back)", timeout, grace)
+	}
+	return nil
+}
+
+// waitForHealthyWithTimeout is waitForHealthy with an optional per-apply
+// timeout (from the bulwark.health.timeout label) that wins over the
+// daemon-wide u.HealthTimeout when positive.
+func (u *Updater) waitForHealthyWithTimeout(ctx context.Context, id string, graceOverride, timeoutOverride time.Duration) (bool, docker.HealthStatus, error) {
 	now := u.Now
 	if now == nil {
 		now = time.Now
 	}
 	timeout := u.HealthTimeout
+	if timeoutOverride > 0 {
+		timeout = timeoutOverride
+	}
 	if timeout <= 0 {
 		timeout = 60 * time.Second
 	}
@@ -551,6 +633,7 @@ func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride t
 	deadline := now().Add(timeout)
 	graceUntil := now().Add(grace)
 	var lastStatus docker.HealthStatus
+	healthyRun := 0 // consecutive healthy polls (health.threshold)
 
 	for {
 		select {
@@ -568,9 +651,15 @@ func (u *Updater) waitForHealthy(ctx context.Context, id string, graceOverride t
 		}
 		lastStatus = insp.Health
 
+		if insp.Health != docker.HealthHealthy {
+			healthyRun = 0
+		}
 		switch insp.Health {
 		case docker.HealthHealthy:
-			return true, insp.Health, nil
+			healthyRun++
+			if healthyRun >= u.HealthThreshold {
+				return true, insp.Health, nil
+			}
 		case docker.HealthUnhealthy:
 			return false, insp.Health, nil
 		case docker.HealthNone:

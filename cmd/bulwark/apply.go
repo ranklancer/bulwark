@@ -7,6 +7,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
@@ -24,6 +25,7 @@ type applyOutcome struct {
 	StackPeer    string // when StackSkipped, the peer container whose failure triggered the skip
 	Blocked      bool   // held by the deploy-time trust gate (verdict=block)
 	BreakGlass   bool   // trust gate failed but an audited break-glass override applied
+	HoldReason   string // when Blocked by something other than the trust gate (e.g. a snapshot hold): why, and how to unblock
 	Err          error
 	NewImage     string
 	OldImage     string
@@ -152,21 +154,52 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			override = overrides(r.Container.Name)
 		}
 		plan := configstore.ComputeEffectiveSnapshot(r.Container.Labels, override)
-		switch {
-		case plan.Dataset != "":
-			opts.SnapshotTarget = plan.Dataset
-			opts.SnapshotLabel = r.Container.Name
-		case plan.Auto:
-			opts.SnapshotAutoInfer = true
+		if plan.Dataset != "" {
+			// Last check before the target reaches zfs/btrfs/restic as an
+			// argument: the label parser and the configstore both validate,
+			// but a value stored before that validation existed must not
+			// slip through (argument injection, e.g. a leading "-").
+			if err := types.ValidateSnapshotTarget(plan.Dataset); err != nil {
+				detail := "snapshot target refused (" + plan.Reason + "): " + err.Error()
+				logger.Error("apply: refused", "container", r.Container.Name, "reason", detail)
+				st.Audit(store.AuditEvent{Action: store.ActionAppliedFailed, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
+				bus.Publish(api.Event{Type: api.EventApplyFailed, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
+				out[r.Container.Name] = applyOutcome{Err: fmt.Errorf("%s", detail), OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+				if project != "" {
+					failedStacks[project] = r.Container.Name
+				}
+				continue
+			}
+		}
+		// A container that asks for a snapshot is never applied without one:
+		// resolve the target (explicit or inferred) or hold for review.
+		target, hold := resolveSnapshotTarget(ctx, plan, u, r.Container.ID)
+		if hold != "" {
+			detail := "snapshot hold: " + hold
+			logger.Warn("apply: held, snapshot wanted but no target", "container", r.Container.Name, "image", r.Container.Image, "reason", hold)
+			st.Audit(store.AuditEvent{Action: store.ActionApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Level: r.Assessment.Level, Digest: r.RegistryDigest, Detail: detail})
+			bus.Publish(api.Event{Type: api.EventApplyBlocked, Container: r.Container.Name, Image: r.Container.Image, Detail: detail})
+			out[r.Container.Name] = applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: pinnedRef(r)}
+			continue
+		}
+		if target != "" {
+			opts.SnapshotTarget = target
 			opts.SnapshotLabel = r.Container.Name
 		}
-		// Pre/post/rollback hook paths from the container's labels.
-		// Empty paths disable the corresponding hook.
+		// Pre/post/rollback hook paths from the container's labels. These
+		// are operator-set only: the scanner drops bulwark.* labels baked
+		// into the image (docker.OperatorLabels), and the hook runner refuses
+		// any path outside hooks_root. Empty paths disable the hook.
 		opts.PreUpdateHook = r.Container.Labels["bulwark.hook.pre-update"]
 		opts.PostUpdateHook = r.Container.Labels["bulwark.hook.post-update"]
 		opts.RollbackHook = r.Container.Labels["bulwark.hook.rollback"]
-		// Forward labels so verify-before-pull honors a break-glass override.
+		// Per-container health wait (bulwark.health.timeout); 0 = daemon default.
+		opts.HealthTimeout = docker.ParseLabels(r.Container.Labels).HealthTimeout
+		// Forward labels so verify-before-pull honors a break-glass override
+		// (operator-set labels only; see the hook comment above).
 		opts.Labels = r.Container.Labels
+		// Never carry an image-baked bulwark.* label onto the next image.
+		opts.DropLabels = r.ImageBakedLabels
 		logger.Info("apply: starting", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", opts.SnapshotTarget, "project", project)
 		// Pass the SAME digest-pinned target the trust gate above just verified
 		// (pinnedRef(r), the identical helper used at the gate call ~30 lines up)
@@ -278,6 +311,9 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, logger *slog
 // eligibleForApply implements the SAFE-or-approved-REVIEW rule. A nil store
 // disables the approval lookup, which means only SAFE updates qualify.
 func eligibleForApply(r scanner.Result, st *store.Store) bool {
+	if len(r.LabelProblems) > 0 {
+		return false // unusable bulwark.* labels: held, never auto-applied
+	}
 	switch r.Assessment.Level {
 	case types.RiskSafe:
 		return true
@@ -307,7 +343,14 @@ func eligibleForApply(r scanner.Result, st *store.Store) bool {
 
 // adjustEventActions overrides the Action field on events for which an
 // auto-apply attempt was made, so notifications show "Auto-updated" or
-// "ROLLBACK" instead of the default "Review needed".
+// "ROLLBACK" instead of the default "Review needed". Failure-class outcomes
+// (blocked by the trust gate, rolled back, failed without rolling back) also
+// get their reason prepended to the event Rationale so every channel's body
+// says why; the error text is scrubbed and truncated by notifier.FailureReason.
+//
+// A rollback that itself failed cannot be told apart yet: updater.Result has
+// no field for it (rollbackPreserved's return value is discarded), so it is
+// reported as an ordinary rollback.
 func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcome) {
 	for i, e := range events {
 		oc, ok := applyMap[e.Container]
@@ -317,14 +360,48 @@ func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcom
 		switch {
 		case oc.Blocked:
 			events[i].Action = types.ActionBlocked
+			held := "Held by the deploy-time trust gate; the update was NOT applied."
+			if oc.HoldReason != "" {
+				held = "Held: " + oc.HoldReason + ". The update was NOT applied."
+			}
+			events[i].Rationale = withFailureReason(held, e.Rationale)
 		case oc.StackSkipped:
 			events[i].Action = types.ActionStackSkipped
 		case oc.RolledBack:
 			events[i].Action = types.ActionRolledBack
+			events[i].Rationale = withFailureReason(failureLine("Update failed and was rolled back", oc.Err), e.Rationale)
 		case oc.Success:
 			events[i].Action = types.ActionAutoUpdated
+		case oc.Err != nil:
+			// Apply failed with no rollback. The failing stage is unknown
+			// (inspect, verify, hook, pull and snapshot errors all precede
+			// any change to the service), so do not claim the service is
+			// up or down; tell the operator to check.
+			events[i].Action = types.ActionFailed
+			events[i].Rationale = withFailureReason(didNotCompleteLine(oc.Err), e.Rationale)
 		}
 	}
+}
+
+func didNotCompleteLine(err error) string {
+	if reason := notifier.FailureReason(err); reason != "" {
+		return "Update did not complete: " + reason + ". Check the container's state."
+	}
+	return "Update did not complete. Check the container's state."
+}
+
+func failureLine(prefix string, err error) string {
+	if reason := notifier.FailureReason(err); reason != "" {
+		return prefix + ": " + reason
+	}
+	return prefix + "."
+}
+
+func withFailureReason(reason, rationale string) string {
+	if rationale == "" {
+		return reason
+	}
+	return reason + "\n" + rationale
 }
 
 // pinnedRef returns the ref that must be verified and applied for this scan

@@ -81,6 +81,20 @@ export default function Settings() {
         <SectionTab id="advanced" label="Advanced YAML" />
       </div>
 
+      {settings?.pinned
+        ?.filter((p) => p.field.startsWith(`${tab}.`))
+        .map((p) => (
+          <div
+            key={p.field}
+            role="alert"
+            className="rounded-md border border-amber-500/50 bg-amber-500/10 px-3 py-2 text-sm"
+          >
+            <code>{p.field}</code> is pinned by the <code>{p.flag}</code> command-line
+            flag. You can still save a value here, but it has no effect until the flag
+            is removed and bulwark is restarted.
+          </div>
+        ))}
+
       {loadingSettings && <p className="text-sm text-muted-foreground">Loading…</p>}
 
       {tab === "classification" && settings && (

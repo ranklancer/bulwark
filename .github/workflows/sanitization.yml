@@ -17,25 +17,35 @@ jobs:
   sanitization:
     name: sanitization
     runs-on: ubuntu-latest
+    timeout-minutes: 10
     permissions:
       contents: read
     steps:
-      - uses: actions/checkout@34e114876b0b11c390a56381ad16ebd13914f8d5 # v4.3.1
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4.4.0
         with:
           fetch-depth: 0
+          persist-credentials: false
 
       - name: Commit identity (author + committer must be GitHub noreply email)
+        # Event values go through env, never ${{ }} inside the script, so no
+        # event field can be interpolated into shell (zizmor template-injection).
+        env:
+          EVENT_NAME: ${{ github.event_name }}
+          PR_BASE: ${{ github.event.pull_request.base.sha }}
+          PR_HEAD: ${{ github.event.pull_request.head.sha }}
+          PUSH_BEFORE: ${{ github.event.before }}
+          PUSH_SHA: ${{ github.sha }}
         run: |
           set -euo pipefail
-          if [ "${{ github.event_name }}" = "pull_request" ]; then
-            range="${{ github.event.pull_request.base.sha }}..${{ github.event.pull_request.head.sha }}"
+          if [ "$EVENT_NAME" = "pull_request" ]; then
+            range="${PR_BASE}..${PR_HEAD}"
             single=""
           else
-            before="${{ github.event.before }}"
+            before="$PUSH_BEFORE"
             if [ -z "$before" ] || [ "$before" = "0000000000000000000000000000000000000000" ]; then
-              range=""; single="${{ github.sha }}"
+              range=""; single="$PUSH_SHA"
             else
-              range="${before}..${{ github.sha }}"; single=""
+              range="${before}..${PUSH_SHA}"; single=""
             fi
           fi
           if [ -n "$single" ]; then
@@ -58,6 +68,7 @@ jobs:
             while IFS= read -r raw; do
               pat="${raw%%#*}"; pat="$(printf '%s' "$pat" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
               [ -z "$pat" ] && continue
+              # shellcheck disable=SC2254 # $pat is an allowlist glob on purpose
               case "$f" in $pat) return 0 ;; esac
             done < "$allowlist"
             return 1
@@ -69,7 +80,7 @@ jobs:
               case "$f" in .github/workflows/sanitization.yml|.sanitization-allowlist) continue ;; esac
               [ -f "$f" ] || continue
               is_allowlisted "$f" && continue
-              while IFS=: read -r lineno match; do
+              while IFS=: read -r lineno _; do
                 [ -z "$lineno" ] && continue
                 echo "::error::${f}:${lineno}: internal identifier (${label}) must not appear in a public-bound repo" >&2
                 fail=1
@@ -96,7 +107,10 @@ jobs:
             export PATH="$HOME/.local/bin:$PATH"
           fi
           command -v gitleaks >/dev/null 2>&1 || { echo "::error::gitleaks not installed" >&2; exit 1; }
-          set +e; gitleaks detect --no-banner --redact --exit-code 1 --source .; rc=$?; set -e
+          # Only history reachable from the commit under test, never other
+          # fetched branches (gitleaks defaults to `git log --all`). --text and
+          # --diff-merges=remerge: see gitleaks.yml.
+          set +e; gitleaks detect --no-banner --redact --exit-code 1 --source . --log-opts="--text --diff-merges=remerge HEAD"; rc=$?; set -e
           case "$rc" in
             0) echo "gitleaks: 0 leaks found -- PASS" ;;
             1) echo "::error::gitleaks found leak(s)" >&2; exit 1 ;;

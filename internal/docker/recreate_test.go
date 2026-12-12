@@ -1,7 +1,9 @@
 package docker
 
 import (
+	"context"
 	"encoding/json"
+	"net/http"
 	"reflect"
 	"strings"
 	"testing"
@@ -301,9 +303,19 @@ func TestJSONEqual(t *testing.T) {
 }
 
 func TestInspectImage_CarriesConfig(t *testing.T) {
-	raw := imageInspect{ID: "sha256:x", Config: json.RawMessage(`{"Env":["A=1"]}`)}
-	if got := raw.normalize(); string(got.Config) != `{"Env":["A=1"]}` {
+	c, srv := newTestClient(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		_, _ = w.Write([]byte(`{"Id":"sha256:x","Config":{"Env":["A=1"],"Labels":{"k":"v"}}}`))
+	}))
+	defer srv.Close()
+	got, err := c.InspectImage(context.Background(), "sha256:x")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(got.Config) != `{"Env":["A=1"],"Labels":{"k":"v"}}` {
 		t.Errorf("Config = %s", got.Config)
+	}
+	if got.Labels["k"] != "v" {
+		t.Errorf("Labels = %v", got.Labels)
 	}
 }
 

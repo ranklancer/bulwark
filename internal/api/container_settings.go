@@ -1,7 +1,6 @@
 package api
 
 import (
-	"encoding/json"
 	"errors"
 	"fmt"
 	"io"
@@ -50,7 +49,7 @@ func (h *StateHandler) putContainerSettings(w http.ResponseWriter, r *http.Reque
 		return
 	}
 	var req containerSettingsView
-	if err := json.Unmarshal(raw, &req); err != nil {
+	if err := decodeStrictJSON(raw, &req); err != nil {
 		writeJSON(w, http.StatusBadRequest, errEnvelope(fmt.Errorf("decode body: %w", err)))
 		return
 	}

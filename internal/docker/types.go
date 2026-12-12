@@ -36,6 +36,11 @@ type ImageInspect struct {
 	ID          string
 	RepoTags    []string
 	RepoDigests []string
+	// Labels are the image's own LABELs (Config.Labels), as baked in by the
+	// image publisher. Never nil after normalize. Docker merges these into
+	// every container created from the image, so they are what separates a
+	// publisher-set label from an operator-set one (see OperatorLabels).
+	Labels map[string]string
 	// Config is the image's own runtime config (Env, Cmd, Entrypoint,
 	// Labels, Volumes, ...). NewCreateConfigFromInspect diffs a
 	// container's Config against it to find the user-set fields.

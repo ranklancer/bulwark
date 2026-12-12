@@ -1,0 +1,3 @@
+# One rule on purpose: a path list can go stale or be edited around.
+# `*` already covers .github/, workflows, scripts and this file.
+* @ranklancer

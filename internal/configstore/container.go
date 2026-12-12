@@ -5,6 +5,8 @@ import (
 	"fmt"
 	"strings"
 	"time"
+
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // ContainerOverride is per-container UI-driven settings the dashboard
@@ -72,6 +74,9 @@ func (s *Store) SetContainerOverride(name string, o ContainerOverride) error {
 	if o.SnapshotDataset != nil {
 		trimmed := strings.TrimSpace(*o.SnapshotDataset)
 		o.SnapshotDataset = &trimmed
+	}
+	if err := validateContainerOverride(o); err != nil {
+		return fmt.Errorf("configstore: %w", err)
 	}
 	_, err := s.Mutate(func(d *Data) error {
 		if d.Containers == nil {
@@ -158,8 +163,16 @@ func isTruthyLabel(v string) bool {
 // validateContainerOverride checks the override's shape. Empty strings
 // for SnapshotDataset are legal (they mean "explicit no-snapshot").
 func validateContainerOverride(o ContainerOverride) error {
-	if o.SnapshotDataset != nil && len(*o.SnapshotDataset) > 256 {
-		return fmt.Errorf("snapshot_dataset is unreasonably long (%d chars)", len(*o.SnapshotDataset))
+	if o.SnapshotDataset != nil {
+		if len(*o.SnapshotDataset) > types.MaxSnapshotTargetLen {
+			return fmt.Errorf("snapshot_dataset is unreasonably long (%d chars)", len(*o.SnapshotDataset))
+		}
+		// Empty means "no snapshot"; anything else must be a usable target.
+		if ds := strings.TrimSpace(*o.SnapshotDataset); ds != "" {
+			if err := types.ValidateSnapshotTarget(ds); err != nil {
+				return fmt.Errorf("snapshot_dataset: %w", err)
+			}
+		}
 	}
 	return nil
 }

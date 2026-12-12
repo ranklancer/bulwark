@@ -15,8 +15,6 @@ import (
 	"regexp"
 	"strings"
 
-	"gopkg.in/yaml.v3"
-
 	"github.com/ranklancer/bulwark/internal/classifier"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
@@ -95,10 +93,10 @@ type RegistryHostCredential struct {
 }
 
 // HooksConfig configures the pre/post/rollback hook subsystem. The single
-// field today is HooksRoot — when set, only scripts inside that directory
-// are allowed to run. Any path supplied via container labels that escapes
-// the root is rejected. Empty HooksRoot keeps the legacy behavior where
-// any executable path is honored.
+// field today is HooksRoot: only scripts inside that directory are allowed to
+// run, and any path supplied via container labels that escapes the root is
+// rejected. Empty HooksRoot means the fixed default (hooks.DefaultHooksRoot,
+// "/hooks"); there is no mode that runs an arbitrary path.
 type HooksConfig struct {
 	HooksRoot string `yaml:"hooks_root"`
 }
@@ -152,13 +150,7 @@ type SnapshotsConfig struct {
 	// filesystem-recoverable without a snapshot backend, so Bulwark
 	// refuses --apply unless this is explicitly set.
 	AllowApplyWithoutBackend bool `yaml:"allow_apply_without_backend"`
-	ZFS                      struct {
-		Datasets []string `yaml:"datasets"`
-	} `yaml:"zfs"`
-	Btrfs struct {
-		Subvolumes []string `yaml:"subvolumes"`
-	} `yaml:"btrfs"`
-	Restic struct {
+	Restic                   struct {
 		Repository   string `yaml:"repository"`
 		PasswordFile string `yaml:"password_file"`
 	} `yaml:"restic"`
@@ -196,10 +188,6 @@ type SnapshotsConfig struct {
 		// with a deprecation warning, for backward compatibility.
 		InsecureTLS bool `yaml:"insecure_tls"`
 	} `yaml:"proxmox"`
-	Retention struct {
-		KeepLast int `yaml:"keep_last"`
-		KeepDays int `yaml:"keep_days"`
-	} `yaml:"retention"`
 }
 
 type HealthConfig struct {
@@ -410,7 +398,7 @@ func Load(path string) (*Config, error) {
 	}
 
 	cfg := Defaults()
-	if err := yaml.Unmarshal([]byte(expanded), cfg); err != nil {
+	if err := decodeStrict([]byte(expanded), cfg); err != nil {
 		return nil, fmt.Errorf("config: parse %s: %w", abs, err)
 	}
 	if err := cfg.Validate(); err != nil {
@@ -424,7 +412,9 @@ func Load(path string) (*Config, error) {
 func Defaults() *Config {
 	c := &Config{}
 	c.Docker.Host = "unix:///var/run/docker.sock"
-	c.Schedule.Check = "0 */6 * * *"
+	// Schedule.Check is deliberately empty: an empty cron means "use
+	// schedule.scan_interval / --scan-interval (default 6h)". A non-empty
+	// default here used to shadow an explicit scan_interval.
 	c.Classification.DefaultRisk = "review"
 	c.Classification.BreakingKeywords = nil // nil means use classifier defaults
 	c.Classification.MigrationKeywords = nil
@@ -437,19 +427,20 @@ func Defaults() *Config {
 	}
 	c.Classification.ChangelogMaxChars = 500
 	c.Snapshots.Backend = "none"
-	c.Snapshots.Retention.KeepLast = 5
-	c.Snapshots.Retention.KeepDays = 30
-	c.Health.Timeout = "120s"
-	c.Health.Interval = "5s"
-	c.Health.Threshold = 3
-	c.Health.GracePeriod = "10s"
+	// Health defaults equal the updater's built-in behaviour and the
+	// --health-timeout flag default, so loading a config never changes
+	// behaviour unless the operator sets a value.
+	c.Health.Timeout = "60s"
+	c.Health.Interval = "2s"
+	c.Health.Threshold = 1
+	c.Health.GracePeriod = "5s"
 	c.API.Enabled = true
 	c.API.Listen = ":8080"
 	c.API.Auth.Type = "none"
 	c.API.Auth.UserHeader = "Remote-User"
 	c.API.Auth.GroupsHeader = "Remote-Groups"
 	c.Logging.Level = "info"
-	c.Logging.Format = "json"
+	c.Logging.Format = "text"
 	return c
 }
 
@@ -526,6 +517,21 @@ func (c *Config) Validate() error {
 		// ok
 	default:
 		return fmt.Errorf("snapshots.backend %q is not a recognized backend", c.Snapshots.Backend)
+	}
+	if err := c.validateNotImplemented(); err != nil {
+		return err
+	}
+	if err := c.validateSchedule(); err != nil {
+		return err
+	}
+	if err := c.validateHealth(); err != nil {
+		return err
+	}
+	if err := c.validateLogging(); err != nil {
+		return err
+	}
+	if err := c.validateHooks(); err != nil {
+		return err
 	}
 	if err := c.validateAuth(); err != nil {
 		return err

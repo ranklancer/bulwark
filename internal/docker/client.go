@@ -157,7 +157,17 @@ func (c *Client) InspectImage(ctx context.Context, idOrRef string) (*ImageInspec
 	if err := json.Unmarshal(body, &raw); err != nil {
 		return nil, fmt.Errorf("docker: decode inspect response: %w", err)
 	}
-	return raw.normalize(), nil
+	// Keep the whole Config block too: recreate diffs a container's Config
+	// against it (NewCreateConfigFromInspect).
+	var rawCfg struct {
+		Config json.RawMessage `json:"Config"`
+	}
+	if err := json.Unmarshal(body, &rawCfg); err != nil {
+		return nil, fmt.Errorf("docker: decode inspect response: %w", err)
+	}
+	out := raw.normalize()
+	out.Config = rawCfg.Config
+	return out, nil
 }
 
 func (c *Client) do(ctx context.Context, method, path string, body io.Reader) (*http.Response, error) {
@@ -233,17 +243,23 @@ func (item containerListItem) normalize() Container {
 
 // imageInspect mirrors /images/<id>/json. We extract only what we need.
 type imageInspect struct {
-	ID          string          `json:"Id"`
-	RepoTags    []string        `json:"RepoTags"`
-	RepoDigests []string        `json:"RepoDigests"`
-	Config      json.RawMessage `json:"Config"`
+	ID          string   `json:"Id"`
+	RepoTags    []string `json:"RepoTags"`
+	RepoDigests []string `json:"RepoDigests"`
+	Config      struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
 }
 
 func (i imageInspect) normalize() *ImageInspect {
+	labels := make(map[string]string, len(i.Config.Labels))
+	for k, v := range i.Config.Labels {
+		labels[k] = v
+	}
 	return &ImageInspect{
 		ID:          i.ID,
 		RepoTags:    append([]string(nil), i.RepoTags...),
 		RepoDigests: append([]string(nil), i.RepoDigests...),
-		Config:      i.Config,
+		Labels:      labels,
 	}
 }
