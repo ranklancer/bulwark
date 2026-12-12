@@ -41,5 +41,6 @@ jobs:
           actionlint
       - name: zizmor (pinned, offline audits)
         run: |
-          pip install --user --quiet zizmor==1.33.1
-          zizmor --offline --min-severity low .github/workflows
+          # pipx ships on GitHub-hosted Ubuntu runners; plain pip is blocked
+          # there by PEP 668 (externally managed environment).
+          pipx run --spec zizmor==1.33.1 zizmor --offline --min-severity low .github/workflows

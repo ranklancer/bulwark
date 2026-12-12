@@ -68,6 +68,7 @@ jobs:
             while IFS= read -r raw; do
               pat="${raw%%#*}"; pat="$(printf '%s' "$pat" | sed -e 's/^[[:space:]]*//' -e 's/[[:space:]]*$//')"
               [ -z "$pat" ] && continue
+              # shellcheck disable=SC2254 # $pat is an allowlist glob on purpose
               case "$f" in $pat) return 0 ;; esac
             done < "$allowlist"
             return 1
@@ -79,7 +80,7 @@ jobs:
               case "$f" in .github/workflows/sanitization.yml|.sanitization-allowlist) continue ;; esac
               [ -f "$f" ] || continue
               is_allowlisted "$f" && continue
-              while IFS=: read -r lineno match; do
+              while IFS=: read -r lineno _; do
                 [ -z "$lineno" ] && continue
                 echo "::error::${f}:${lineno}: internal identifier (${label}) must not appear in a public-bound repo" >&2
                 fail=1

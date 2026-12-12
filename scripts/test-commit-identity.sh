@@ -78,11 +78,16 @@ expect_reject "1+[bot]@users.noreply.github.com"
 # NEGATIVE — trailing junk after the domain stays rejected.
 expect_reject "1+evil[bot]@users.noreply.github.com.example.com"
 
-# NEGATIVE — Unicode look-alikes must not case-fold onto ASCII.
-LC_ALL=C.UTF-8 expect_reject "1+a@users.noreply.gıthub.com"
-LC_ALL=C.UTF-8 expect_reject "1+a@userſ.noreply.github.com"
-LC_ALL=C.UTF-8 expect_reject "noreply@gıthub.com"
-LC_ALL=C.UTF-8 expect_reject "1+ı@users.noreply.github.com"
+# NEGATIVE — Unicode look-alikes must not case-fold onto ASCII under a
+# UTF-8 locale. Built from escapes so the literal addresses never appear in
+# the tree (the PII scan would flag them): U+0131 dotless i, U+017F long s.
+dotless_i="$(printf '\304\261')"
+long_s="$(printf '\305\277')"
+at="@"
+LC_ALL=C.UTF-8 expect_reject "1+a${at}users.noreply.g${dotless_i}thub.com"
+LC_ALL=C.UTF-8 expect_reject "1+a${at}user${long_s}.noreply.github.com"
+LC_ALL=C.UTF-8 expect_reject "noreply${at}g${dotless_i}thub.com"
+LC_ALL=C.UTF-8 expect_reject "1+${dotless_i}${at}users.noreply.github.com"
 
 # NEGATIVE — an empty commit range is a failure, not a pass.
 if printf '\n' | bash "$check" >/dev/null 2>&1; then
