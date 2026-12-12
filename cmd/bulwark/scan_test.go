@@ -58,11 +58,13 @@ func TestCmdScan_JSON_OneUpdate_OneNoChange_OneSkipped(t *testing.T) {
 			},
 			{
 				ID: "c3", Name: "secret",
-				Image:  "ghcr.io/owner/private:1.0",
-				Labels: map[string]string{"bulwark.enable": "false"},
+				Image:   "ghcr.io/owner/private:1.0",
+				ImageID: "sha256:priv",
+				Labels:  map[string]string{"bulwark.enable": "false"},
 			},
 		},
 		images: map[string]*docker.ImageInspect{
+			"sha256:priv":  {}, // no image labels: the opt-out is the operator's
 			"sha256:olda":  {RepoDigests: []string{"lscr.io/linuxserver/sonarr@sha256:older"}},
 			"sha256:samea": {RepoDigests: []string{"lscr.io/linuxserver/radarr@sha256:current"}},
 		},

@@ -2,6 +2,7 @@ package config
 
 import (
 	"fmt"
+	"path/filepath"
 	"strings"
 	"time"
 
@@ -157,6 +158,23 @@ const (
 	LogFormatJSON = "json"
 	LogFormatText = "text"
 )
+
+// validateHooks requires hooks.hooks_root, when set, to be an absolute path
+// other than the filesystem root: "/" would let a label name any executable,
+// the "any path" mode that must not exist. Empty means the fixed default.
+func (c *Config) validateHooks() error {
+	root := strings.TrimSpace(c.Hooks.HooksRoot)
+	if root == "" {
+		return nil
+	}
+	if !filepath.IsAbs(root) {
+		return fmt.Errorf("hooks.hooks_root %q must be an absolute path", c.Hooks.HooksRoot)
+	}
+	if filepath.Clean(root) == string(filepath.Separator) {
+		return fmt.Errorf("hooks.hooks_root %q must not be the filesystem root", c.Hooks.HooksRoot)
+	}
+	return nil
+}
 
 func (c *Config) validateLogging() error {
 	switch strings.ToLower(strings.TrimSpace(c.Logging.Level)) {
