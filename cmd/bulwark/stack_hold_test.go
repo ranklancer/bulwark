@@ -102,8 +102,8 @@ func TestApplyEligibleUpdates_LabelProblemHoldsComposeStack(t *testing.T) {
 	results[0].LabelProblems = []string{"bulwark.risk: unknown value"}
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
 	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
-	if _, ok := out["app"]; ok {
-		t.Fatalf("app with label problems is not an apply candidate, got %+v", out["app"])
+	if oc := out["app"]; !oc.Blocked || !strings.Contains(oc.HoldReason, "unusable bulwark.* labels") {
+		t.Fatalf("app with label problems must be reported held, got %+v", oc)
 	}
 	if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" {
 		t.Fatalf("db must be stack-skipped behind app's label hold, got %+v", oc)
@@ -324,4 +324,23 @@ func TestApplyEligibleUpdates_LabelProblemHoldIsAudited(t *testing.T) {
 		}
 	}
 	t.Fatalf("no apply.blocked audit for app's label hold: %+v", events)
+}
+
+// The apply pipeline marks an inferred target so the updater re-checks it:
+// a container sharing the dataset that starts during the pull stops the
+// update before the snapshot.
+func TestApplyEligibleUpdates_InferredTargetRecheckedBeforeSnapshot(t *testing.T) {
+	st := openStore(t)
+	results, stub, upd, fr := autoFixture(t)
+	stub.containers["radarr-id"] = sampleUpdaterInspect("radarr-id", "radarr", "example.com/radarr:1")
+	stub.containers["radarr-id"].HostConfig = []byte(`{"Binds":["/mnt/tank/apps/radarr:/config"]}`)
+	stub.runningAfterPull = []docker.Container{{ID: "radarr-id", Name: "radarr"}}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	oc := out["sonarr"]
+	if oc.Success || !errors.Is(oc.Err, detect.ErrSharedTarget) {
+		t.Fatalf("re-check must refuse the shared dataset, got %+v", oc)
+	}
+	if len(fr.Calls()) != 0 || stub.stops != 0 {
+		t.Fatalf("no snapshot or stop after refusal: zfs=%v stops=%d", fr.Calls(), stub.stops)
+	}
 }

@@ -103,9 +103,9 @@ type applyCandidate struct {
 	proceeding []applyRecord
 }
 
-// applyRecord is one deferred audit entry plus live event.
+// applyRecord is one deferred log line, audit entry and live event.
 type applyRecord struct {
-	action, eventType, detail string
+	logMsg, action, eventType, detail string
 }
 
 // runApplyPhase is the apply pipeline shared by the real run and dry-run.
@@ -146,14 +146,18 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			continue
 		}
 		project := r.Container.ComposeProject()
-		if len(r.LabelProblems) > 0 {
-			// Unusable bulwark.* labels hold the container (it is never
-			// auto-applied) and, like any hold, its compose project.
-			markHeld(project, r.Container.Name)
-			rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, "unusable bulwark.* labels: "+strings.Join(r.LabelProblems, "; "))
-			continue
+		if !levelEligible(r, rec.st) {
+			continue // waiting for review or BREAKING: not a hold
 		}
-		if !eligibleForApply(r, rec.st) {
+		if len(r.LabelProblems) > 0 {
+			// An update that would otherwise auto-apply but carries
+			// unusable bulwark.* labels is held, and like any hold it
+			// holds its compose project.
+			detail := "unusable bulwark.* labels: " + strings.Join(r.LabelProblems, "; ")
+			logger.Warn("apply: held, unusable labels", "container", r.Container.Name, "reason", detail, "dry_run", rec.dryRun)
+			rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, detail)
+			markHeld(project, r.Container.Name)
+			candidates = append(candidates, applyCandidate{r: r, project: project, held: &applyOutcome{Blocked: true, HoldReason: detail, OldImage: r.Container.Image, NewImage: pinnedRef(r)}})
 			continue
 		}
 		c := prepareApply(ctx, r, u, rec, gate, metrics, overrides)
@@ -185,6 +189,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			}
 		}
 		for _, p := range c.proceeding {
+			logger.Warn(p.logMsg, "container", r.Container.Name, "image", r.Container.Image, "detail", p.detail, "dry_run", rec.dryRun)
 			rec.record(r, p.action, p.eventType, p.detail)
 		}
 		if rec.dryRun {
@@ -227,6 +232,8 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 	// A nil or disabled gate is a no-op (zero behavior change).
 	if gate != nil && gate.Policy.Enabled {
 		verdict := gate.Evaluate(ctx, verify.Input{PinnedRef: pinnedRef(r), Labels: r.Container.Labels})
+		// The metric counts verdicts evaluated, including for an update
+		// that is later stack-skipped; dry-run counts none.
 		if !rec.dryRun {
 			metrics.IncVerdict(string(verdict.Decision))
 		}
@@ -242,8 +249,7 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 				reason = verdict.BreakGlass.Reason
 			}
 			detail := "break-glass: " + reason + " - " + verdict.Summary()
-			logger.Warn("apply: trust gate overridden by break-glass", "container", r.Container.Name, "image", r.Container.Image, "reason", reason, "dry_run", rec.dryRun)
-			c.proceeding = append(c.proceeding, applyRecord{store.ActionApplyBreakGlass, api.EventApplyBreakGlass, detail})
+			c.proceeding = append(c.proceeding, applyRecord{"apply: trust gate overridden by break-glass", store.ActionApplyBreakGlass, api.EventApplyBreakGlass, detail})
 		case verify.DecisionWarn:
 			// the design notes warn/observe: surface what WOULD block, then let the
 			// apply proceed (warn never holds). Previously this verdict was
@@ -251,8 +257,7 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 			// log, an audit entry and a bus event so operators can see the
 			// would-block set and progress warn -> identities -> block.
 			warnDetail := "would-block (warn mode) [" + string(verdict.Remediation()) + "]: " + verdict.Summary()
-			logger.Warn("apply: trust-gate would-block (warn mode)", "container", r.Container.Name, "image", r.Container.Image, "remediation", string(verdict.Remediation()), "reason", verdict.Summary(), "dry_run", rec.dryRun)
-			c.proceeding = append(c.proceeding, applyRecord{store.ActionApplyWouldBlock, api.EventApplyWouldBlock, warnDetail})
+			c.proceeding = append(c.proceeding, applyRecord{"apply: trust-gate would-block (warn mode)", store.ActionApplyWouldBlock, api.EventApplyWouldBlock, warnDetail})
 		}
 	}
 	opts := updater.ApplyOptions{}
@@ -372,10 +377,10 @@ func applyOne(ctx context.Context, r scanner.Result, u *updater.Updater, rec app
 
 // eligibleForApply implements the SAFE-or-approved-REVIEW rule. A nil store
 // disables the approval lookup, which means only SAFE updates qualify.
-func eligibleForApply(r scanner.Result, st *store.Store) bool {
-	if len(r.LabelProblems) > 0 {
-		return false // unusable bulwark.* labels: held, never auto-applied
-	}
+// Unusable bulwark.* labels are checked by runApplyPhase after this, so a
+// label problem is reported as a hold only on an update that would
+// otherwise auto-apply.
+func levelEligible(r scanner.Result, st *store.Store) bool {
 	switch r.Assessment.Level {
 	case types.RiskSafe:
 		return true

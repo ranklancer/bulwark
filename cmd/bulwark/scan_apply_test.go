@@ -51,9 +51,15 @@ type stubUpdaterDocker struct {
 	// running is what ListContainers reports (snapshot auto-infer's
 	// shared-dataset check).
 	running []docker.Container
+	// runningAfterPull is added to running once an image was pulled (a
+	// container that starts during the update).
+	runningAfterPull []docker.Container
 }
 
 func (s *stubUpdaterDocker) ListContainers(_ context.Context, _ bool) ([]docker.Container, error) {
+	if atomic.LoadInt32(&s.pulls) > 0 {
+		return append(append([]docker.Container(nil), s.running...), s.runningAfterPull...), nil
+	}
 	return s.running, nil
 }
 

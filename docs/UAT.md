@@ -468,7 +468,8 @@ What to check:
   pending work.
 - `--dry-run`: `docker ps` shows zero new containers. `bulwark
   audit` rows have `"detail": "dry-run"` (or start with
-  `dry-run: ` for a hold); a container that would be held is
+  `dry-run: ` for holds, stack-skips, break-glass and would-block
+  entries); a container that would be held is
   reported as held, not as "would apply".
 - `POST /api/v1/scans`: returns 202 immediately; the new scan
   appears in `bulwark history list` within seconds.

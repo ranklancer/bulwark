@@ -212,23 +212,22 @@ Flags:`)
 			if err != nil {
 				return fmt.Errorf("scan: health settings: %w", err)
 			}
-			// verify-before-pull (the verify-before-pull design): --apply must respect the same trust
-			// gate the daemon uses; without this, scan --apply would silently
-			// pull unverified images.
-			// The same gate is the deploy-time trust gate of the apply
-			// phase, as in `bulwark run`: a block holds the container (and
-			// its compose stack) before anything is pulled, and dry-run
-			// previews the verdict.
-			g, err := attachVerifyGate(upd, loaded)
-			if err != nil {
-				return fmt.Errorf("scan: verify: %w", err)
-			}
-			verifyGate = g
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {
 			return errors.New("scan: --apply requires a real Docker client; pass --docker-host or run inside a container with the socket mounted")
 		}
+		// verify-before-pull (the verify-before-pull design): --apply must
+		// respect the same trust gate the daemon uses; without this, scan
+		// --apply would silently pull unverified images. The same gate is
+		// the deploy-time check of the apply phase, as in `bulwark run`: a
+		// block holds the container (and its compose stack) before anything
+		// is pulled, and dry-run previews the verdict.
+		g, err := attachVerifyGate(upd, loaded)
+		if err != nil {
+			return fmt.Errorf("scan: verify: %w", err)
+		}
+		verifyGate = g
 	}
 
 	logger.Info("starting scan", "all", *all, "concurrency", *concurrency, "store", st != nil, "apply", *apply, "dry_run", *dryRun)

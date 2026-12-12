@@ -791,7 +791,8 @@ calls the updater:
 bulwark run --apply --dry-run --config /config/bulwark.yaml --data-dir /data
 ```
 
-Audit events get `"detail": "dry-run"` (holds: `dry-run: <reason>`)
+Audit events get `"detail": "dry-run"` (other entries, such as holds,
+stack-skips, break-glass and would-block, start with `dry-run: `)
 so you can grep for what *would* have happened without anything
 actually moving.
 
