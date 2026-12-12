@@ -149,3 +149,27 @@ func TestReloadSchedule_ConcurrentRace(t *testing.T) {
 		t.Fatal("SetCron never called")
 	}
 }
+
+// Explicit --cron / --scan-interval beat a dashboard schedule.check at startup.
+func TestResolveStartupSchedule_FlagBeatsDashboard(t *testing.T) {
+	cs, err := configstore.Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := cs.PatchSection("schedule", []byte(`{"check":"0 5 * * *"}`), func(b []byte, v any) error { return json.Unmarshal(b, v) }); err != nil {
+		t.Fatal(err)
+	}
+	loaded := config.Defaults()
+	cron, _ := resolveStartupSchedule(loaded, cs, scheduleFlags{cronSet: true, cron: "0 3 * * *", interval: 6 * time.Hour})
+	if cron != "0 3 * * *" {
+		t.Errorf("--cron lost to dashboard: %q", cron)
+	}
+	cron, iv := resolveStartupSchedule(loaded, cs, scheduleFlags{intervalSet: true, interval: time.Hour})
+	if cron != "" || iv != time.Hour {
+		t.Errorf("--scan-interval lost to dashboard: cron=%q iv=%v", cron, iv)
+	}
+	cron, _ = resolveStartupSchedule(loaded, cs, scheduleFlags{interval: 6 * time.Hour})
+	if cron != "0 5 * * *" {
+		t.Errorf("dashboard cron not applied without flags: %q", cron)
+	}
+}

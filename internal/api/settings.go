@@ -7,6 +7,7 @@ import (
 	"fmt"
 	"io"
 	"net/http"
+	"strings"
 
 	"gopkg.in/yaml.v3"
 
@@ -22,6 +23,40 @@ import (
 type settingsResponse struct {
 	Settings configstore.SettingsOverride  `json:"settings"`
 	Sections []configstore.SettingsSection `json:"sections"`
+	// Pinned lists settings an explicit CLI flag overrides; dashboard edits to
+	// them are stored but have no effect until the flag is removed.
+	Pinned []PinnedSetting `json:"pinned"`
+	// Warnings is set on PATCH responses when the patch touched a pinned field.
+	Warnings []string `json:"warnings,omitempty"`
+}
+
+// PinnedSetting names a "section.field" setting pinned by a CLI flag.
+type PinnedSetting struct {
+	Field string `json:"field"`
+	Flag  string `json:"flag"`
+}
+
+// patchWarnings returns one warning per pinned field present in the raw PATCH
+// body for section. The patch is still accepted and stored (it is valid, and
+// takes effect once the flag is removed); rejecting with 409 would block
+// preparing the dashboard value, so the operator is told instead.
+func (h *StateHandler) patchWarnings(section string, raw []byte) []string {
+	if len(h.PinnedSettings) == 0 {
+		return nil
+	}
+	var keys map[string]json.RawMessage
+	if json.Unmarshal(raw, &keys) != nil {
+		return nil
+	}
+	var out []string
+	for _, p := range h.PinnedSettings {
+		if sec, field, ok := strings.Cut(p.Field, "."); ok && sec == section {
+			if _, hit := keys[field]; hit {
+				out = append(out, fmt.Sprintf("%s is pinned by the %s command-line flag: the value was saved but has no effect until the flag is removed", p.Field, p.Flag))
+			}
+		}
+	}
+	return out
 }
 
 // effectiveConfigResponse is the wire shape of GET /api/v1/config/effective.
@@ -41,7 +76,15 @@ func (h *StateHandler) getSettings(w http.ResponseWriter, _ *http.Request) {
 	writeJSON(w, http.StatusOK, settingsResponse{
 		Settings: redactSettings(h.ConfigStore.Settings()),
 		Sections: configstore.SettingsSections,
+		Pinned:   h.pinned(),
 	})
+}
+
+func (h *StateHandler) pinned() []PinnedSetting {
+	if h.PinnedSettings == nil {
+		return []PinnedSetting{}
+	}
+	return h.PinnedSettings
 }
 
 // redactSettings returns a copy of o with secret fields replaced by
@@ -188,6 +231,8 @@ func (h *StateHandler) patchSettingsSection(w http.ResponseWriter, r *http.Reque
 	writeJSON(w, http.StatusOK, settingsResponse{
 		Settings: out,
 		Sections: configstore.SettingsSections,
+		Pinned:   h.pinned(),
+		Warnings: h.patchWarnings(section, raw),
 	})
 }
 

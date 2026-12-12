@@ -256,3 +256,50 @@ func TestStateAPI_PatchSchedule_FileScanIntervalExplained(t *testing.T) {
 		t.Errorf("rejected patch persisted: %+v", cs.Settings().Schedule)
 	}
 }
+
+func TestStateAPI_PinnedSettings(t *testing.T) {
+	h, _ := newStateHandlerWithConfigStore(t)
+	h.PinnedSettings = []PinnedSetting{{Field: "health.timeout", Flag: "--health-timeout"}}
+	srv := newStateServer(t, h)
+
+	resp, err := srv.Client().Get(srv.URL + "/api/v1/config/settings")
+	if err != nil {
+		t.Fatal(err)
+	}
+	var got settingsResponse
+	if err := json.NewDecoder(resp.Body).Decode(&got); err != nil {
+		t.Fatal(err)
+	}
+	resp.Body.Close()
+	if len(got.Pinned) != 1 || got.Pinned[0].Flag != "--health-timeout" {
+		t.Fatalf("pinned = %+v", got.Pinned)
+	}
+
+	patch := func(section, body string) settingsResponse {
+		req, _ := http.NewRequest(http.MethodPatch, srv.URL+"/api/v1/config/"+section, strings.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
+		r, err := srv.Client().Do(req)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer r.Body.Close()
+		if r.StatusCode != http.StatusOK {
+			t.Fatalf("PATCH %s status = %d", section, r.StatusCode)
+		}
+		var out settingsResponse
+		if err := json.NewDecoder(r.Body).Decode(&out); err != nil {
+			t.Fatal(err)
+		}
+		return out
+	}
+	out := patch("health", `{"timeout":"90s"}`)
+	if len(out.Warnings) != 1 || !strings.Contains(out.Warnings[0], "--health-timeout") {
+		t.Errorf("warnings = %v, want one naming --health-timeout", out.Warnings)
+	}
+	if out.Settings.Health == nil || out.Settings.Health.Timeout == nil || *out.Settings.Health.Timeout != "90s" {
+		t.Errorf("pinned patch not stored: %+v", out.Settings.Health)
+	}
+	if out := patch("health", `{"interval":"5s"}`); len(out.Warnings) != 0 {
+		t.Errorf("unpinned field warned: %v", out.Warnings)
+	}
+}

@@ -303,7 +303,7 @@ Flags:`)
 				HealthTimeout: *healthTimeout,
 				MountTable:    mountTable,
 			}
-			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"), false)
+			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
 			if err != nil {
 				return fmt.Errorf("run: health settings: %w", err)
 			}
@@ -377,16 +377,10 @@ Flags:`)
 		// long-lived Updater. Scans run sequentially in a single
 		// goroutine, so this write is race-free in practice; the
 		// updater reads these fresh in its waitForHealthy helper.
-		// Precedence for the timeout: dashboard (UI) override > explicit
-		// --health-timeout > config file > built-in default.
+		// Precedence for the timeout: explicit --health-timeout > dashboard
+		// (UI) override > config file > built-in default.
 		if upd != nil && effective != nil {
-			uiTimeout := false
-			if configStore != nil {
-				if h := configStore.Settings().ToUISettings().Health; h != nil && h.Timeout != nil {
-					uiTimeout = true
-				}
-			}
-			if hs, err := resolveHealth(effective, *healthTimeout, flagPassed(fs, "health-timeout"), uiTimeout); err != nil {
+			if hs, err := resolveHealth(effective, *healthTimeout, flagPassed(fs, "health-timeout")); err != nil {
 				logger.Warn("run: ignoring invalid health settings", "err", err)
 			} else {
 				hs.applyTo(upd)
@@ -568,6 +562,7 @@ Flags:`)
 		// scanJob already re-reads the configstore per cycle, so
 		// classification changes propagate automatically; the only
 		// subsystem that needs a kick is the cron scheduler.
+		PinnedSettings: pinnedSettings(schedFlags, flagPassed(fs, "health-timeout"), flagPassed(fs, "v")),
 		ReloadConfig: func() {
 			if schedulerSetCron == nil || configStore == nil {
 				return
@@ -878,11 +873,12 @@ func (h healthResolved) applyTo(u *updater.Updater) {
 	}
 }
 
-// resolveHealth merges health settings. For the timeout the order is:
-// dashboard override (uiTimeoutSet) > explicit --health-timeout (flagSet) >
-// config file (or its default) > the flag's default. The config default equals
-// the flag default, so a config without health.timeout never overrides a flag.
-func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet, uiTimeoutSet bool) (healthResolved, error) {
+// resolveHealth merges health settings. effective is the file config with any
+// dashboard override already applied. For the timeout the order is:
+// explicit --health-timeout (flagSet) > dashboard override > config file (or
+// its default) > the flag's default. The config default equals the flag
+// default, so a config without health.timeout never overrides a flag.
+func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet bool) (healthResolved, error) {
 	out := healthResolved{HealthSettings: config.HealthSettings{Timeout: flagTimeout}}
 	if effective == nil {
 		return out, config.CheckHealthCombination(out.HealthSettings)
@@ -892,7 +888,7 @@ func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet,
 		return out, err
 	}
 	timeout := flagTimeout
-	if hs.Timeout > 0 && (uiTimeoutSet || !flagSet) {
+	if hs.Timeout > 0 && !flagSet {
 		timeout = hs.Timeout
 	}
 	hs.Timeout = timeout
@@ -912,4 +908,24 @@ func checkHealthTimeoutFlag(d time.Duration) error {
 		return fmt.Errorf("--health-timeout %s must be between %s and %s", d, config.MinHealthTimeout, config.MaxHealthTimeout)
 	}
 	return nil
+}
+
+// pinnedSettings lists the dashboard-editable settings an explicit CLI flag
+// overrides, so the API can warn that a dashboard edit has no effect while the
+// flag is present. Flags beat the dashboard, which beats the config file.
+func pinnedSettings(f scheduleFlags, healthTimeoutSet, verboseSet bool) []api.PinnedSetting {
+	var out []api.PinnedSetting
+	switch {
+	case f.cronSet:
+		out = append(out, api.PinnedSetting{Field: "schedule.check", Flag: "--cron"})
+	case f.intervalSet:
+		out = append(out, api.PinnedSetting{Field: "schedule.check", Flag: "--scan-interval"})
+	}
+	if healthTimeoutSet {
+		out = append(out, api.PinnedSetting{Field: "health.timeout", Flag: "--health-timeout"})
+	}
+	if verboseSet {
+		out = append(out, api.PinnedSetting{Field: "logging.level", Flag: "-v"})
+	}
+	return out
 }

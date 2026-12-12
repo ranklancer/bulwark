@@ -208,7 +208,7 @@ Flags:`)
 				Logger:        logger,
 				HealthTimeout: *healthTimeout,
 			}
-			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"), false)
+			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
 			if err != nil {
 				return fmt.Errorf("scan: health settings: %w", err)
 			}
