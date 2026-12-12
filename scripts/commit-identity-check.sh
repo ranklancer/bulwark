@@ -19,9 +19,17 @@
 # prefix, so any unregistered or attacker-shaped address passed. This pattern
 # anchors both alternatives, requires the numeric id, and validates the
 # username side (alphanumeric start/end, hyphens allowed but never doubled).
+#
+# GitHub App bot accounts (Dependabot, Renovate apps, review bots) commit as
+#   <numeric-id>+<app-slug>[bot]@users.noreply.github.com
+# The literal "[bot]" suffix is reserved by GitHub for App bot users; a human
+# login cannot contain "[" or "]". The suffix is accepted ONLY in that exact
+# position, after a well-formed slug and with the numeric-id prefix, so the
+# class-H unprovisioned shapes above stay rejected. Without this, every bot
+# PR (dependency updates included) failed this gate.
 set -euo pipefail
 
-pattern='^(noreply@github\.com|[0-9]+\+[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9])*@users\.noreply\.github\.com)$'
+pattern='^(noreply@github\.com|[0-9]+\+[A-Za-z0-9]([A-Za-z0-9]|-[A-Za-z0-9])*(\[bot\])?@users\.noreply\.github\.com)$'
 
 bad=0
 while read -r h ae ce; do

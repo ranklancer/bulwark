@@ -47,6 +47,11 @@ expect_reject() {
 expect_accept "325855022+caradon-harness@users.noreply.github.com"
 expect_accept "43620530+ranklancer@users.noreply.github.com"
 
+# GitHub App bot identities (Dependabot, Renovate app, review bots).
+expect_accept "49699333+dependabot[bot]@users.noreply.github.com"
+expect_accept "29139614+renovate[bot]@users.noreply.github.com"
+expect_accept "41898282+github-actions[bot]@users.noreply.github.com"
+
 # Legacy generic GitHub noreply address (used by GitHub for web-flow merges).
 expect_accept "noreply@github.com"
 
@@ -63,6 +68,15 @@ expect_reject "attacker+caradon-harness@users.noreply.github.com"
 
 # NEGATIVE — the username side must not be empty.
 expect_reject "325855022+@users.noreply.github.com"
+
+# NEGATIVE — "[bot]" only counts as a suffix with the numeric-id prefix.
+expect_reject "dependabot[bot]@users.noreply.github.com"
+# NEGATIVE — "[bot]" must be the exact suffix, not embedded or repeated.
+expect_reject "1+evil[bot]x@users.noreply.github.com"
+expect_reject "1+evil[bot][bot]@users.noreply.github.com"
+expect_reject "1+[bot]@users.noreply.github.com"
+# NEGATIVE — trailing junk after the domain stays rejected.
+expect_reject "1+evil[bot]@users.noreply.github.com.example.com"
 
 if [ "$fail" -ne 0 ]; then
   echo "commit-identity negative test: FAILED" >&2
