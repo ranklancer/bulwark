@@ -93,10 +93,10 @@ type RegistryHostCredential struct {
 }
 
 // HooksConfig configures the pre/post/rollback hook subsystem. The single
-// field today is HooksRoot — when set, only scripts inside that directory
-// are allowed to run. Any path supplied via container labels that escapes
-// the root is rejected. Empty HooksRoot keeps the legacy behavior where
-// any executable path is honored.
+// field today is HooksRoot: only scripts inside that directory are allowed to
+// run, and any path supplied via container labels that escapes the root is
+// rejected. Empty HooksRoot means the fixed default (hooks.DefaultHooksRoot,
+// "/hooks"); there is no mode that runs an arbitrary path.
 type HooksConfig struct {
 	HooksRoot string `yaml:"hooks_root"`
 }
@@ -528,6 +528,9 @@ func (c *Config) Validate() error {
 		return err
 	}
 	if err := c.validateLogging(); err != nil {
+		return err
+	}
+	if err := c.validateHooks(); err != nil {
 		return err
 	}
 	if err := c.validateAuth(); err != nil {

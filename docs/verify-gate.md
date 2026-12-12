@@ -162,8 +162,51 @@ blocked (for example, a vendor image that is not yet signed). It is set with
 container labels:
 
 - `bulwark.verify.break-glass` — a non-empty human reason. Required to activate.
-- `bulwark.verify.break-glass-expires` — optional RFC3339 timestamp. A past or
-  unparseable expiry is not honoured (fail-closed).
+- `bulwark.verify.break-glass-expires` — RFC3339 timestamp, at most 30 days
+  ahead. Required: a break-glass with no expiry, or with a past, unparseable or
+  too-distant one, is not honoured (fail-closed), and a container carrying a
+  break-glass with a missing, unparseable or too-distant expiry is held from
+  auto-apply until the label is fixed.
+
+Only the operator can grant break-glass. Docker copies an image's own `LABEL`s
+onto every container made from it, so the scanner compares each container's
+`bulwark.*` labels with its running image's labels and drops any the image
+supplied before the gate sees them. A label the operator set in compose (or
+with `docker run --label`) to a value that differs from the image's is kept. If
+the running image cannot be inspected, the container is held from auto-apply,
+because the source of its labels cannot be established. When bulwark recreates
+a container it removes the old image's `bulwark.*` labels from the new
+container, so they are never carried forward and mistaken for the operator's.
+
+The same rule covers every `bulwark.*` label except `bulwark.risk` (which can
+only raise risk). An image-baked hook, snapshot or `bulwark.enable: "false"`
+label holds the container from auto-apply rather than letting it update
+without that step; it is still scanned and notified about. To override an
+image's label, set the same key on the container to a different value (`""`
+for no hook).
+
+If the operator sets a label to exactly the value the image bakes in, the two
+cannot be told apart, so the label is treated as the image's: it is ignored
+and not carried onto the recreated container. Use a different value (for a
+hook, a different path to the same script) or the dashboard's per-container
+settings.
+
+Known limit: the check compares against the image the container runs now. A
+label that some other tool (an older bulwark, Watchtower, a "recreate" button)
+copied from an earlier image onto the container as an explicit label, and that
+the current image no longer carries, looks operator-set. Break-glass exposure
+from this is bounded by the 30-day expiry cap.
+
+Upgrading:
+
+- A break-glass label with no expiry, or one more than 30 days ahead, now holds
+  its container, even with the verify gate disabled.
+- Hooks run only from `hooks.hooks_root` (default `/hooks`; it must be an
+  absolute path other than `/`), and hook paths must be absolute, so a hook
+  elsewhere fails and a failing pre-update hook aborts the update.
+- A container with operator-only `bulwark.*` labels needs its running image to
+  be inspectable (`GET /images/{id}/json`; allow it on a socket proxy), or it
+  is held from auto-apply.
 
 Break-glass is intentionally easy to set but never silent: every honoured
 override is written to the append-only audit log and counted in metrics.

@@ -142,10 +142,10 @@ health:
 # bulwark.hook.rollback) point at scripts on the host. This block
 # gates which paths are allowed.
 hooks:
-  # When set, only scripts under this directory may run. Paths
-  # supplied via labels that escape the root (symlinks, "..") are
-  # rejected. Empty disables the sandbox — every label-supplied path
-  # is honoured. Strongly recommended for any --apply deployment.
+  # Only scripts under this directory may run. Paths supplied via
+  # labels that escape the root (symlinks, "..") are rejected. Empty
+  # means the default, /hooks (the example compose file's read-only
+  # hooks mount). There is no setting that allows any path.
   hooks_root: ""
 
 # Container labels Bulwark understands (anything else under bulwark.* makes the
@@ -159,6 +159,12 @@ hooks:
 #   bulwark.health.timeout: 300s       per-container health wait (1s..1h)
 #   bulwark.snapshot.dataset: pool/x   snapshot target
 #   bulwark.snapshot.auto: "true"      infer the snapshot target from bind mounts
+#   bulwark.verify.break-glass: "why"  let a trust-gate block through (audited)
+#   bulwark.verify.break-glass-expires: 2026-01-02T15:04:05Z   REQUIRED, <= 30 days ahead
+# Only labels set on the container (compose labels, docker run --label) count.
+# bulwark.* labels baked into an image by its publisher are ignored (except
+# bulwark.risk, which only raises risk); a baked hook, snapshot or opt-out
+# label holds the container from auto-apply until you set your own value.
 
 # Private-registry credentials. Bulwark resolves credentials in this
 # order: explicit YAML hosts first, then ~/.docker/config.json (if
