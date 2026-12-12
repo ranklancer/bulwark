@@ -454,7 +454,7 @@ func TestU10e_FailedDependencyKeepsStackSkipped(t *testing.T) {
 	deps := scanDeps{Docker: fd, Registry: fr, Store: st, Updater: upd, Gate: scanGate()}
 	for cycle := 1; cycle <= 2; cycle++ {
 		var stdout, stderr bytes.Buffer
-		if err := cmdScanWith([]string{"--no-fetch-notes", "--no-color", "--apply"}, &stdout, &stderr, deps); err != nil {
+		if err := cmdScanWith(withNoSnapshotBackendConfig(t, "--no-fetch-notes", "--no-color", "--apply"), &stdout, &stderr, deps); err != nil {
 			t.Fatalf("cycle %d: %v", cycle, err)
 		}
 		if got := atomic.LoadInt32(&stubDoc.pulls); got != 1 {

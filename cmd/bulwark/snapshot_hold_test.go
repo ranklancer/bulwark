@@ -83,7 +83,8 @@ func TestApplyEligibleUpdates_SnapshotHold(t *testing.T) {
 			}
 			results, stub := holdFixture(tc.labels)
 			upd := &updater.Updater{Docker: stub, Snapshots: tc.snaps, MountTable: tc.mt, Logger: slog.Default()}
-			out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+			pinResults(t, st, results) // U10e: pinned and scanned, so eligible
+			out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 			assertSnapshotHold(t, st, out, stub, tc.reason)
 			if !strings.Contains(strings.Join(auditDetails(t, st), "\n"), tc.advice) {
 				t.Errorf("hold reason should carry advice %q, got %v", tc.advice, auditDetails(t, st))
@@ -119,7 +120,8 @@ func TestApplyEligibleUpdates_SnapshotAutoResolvedPassesExplicitTarget(t *testin
 	results, stub := holdFixture(map[string]string{"bulwark.snapshot.auto": "true"})
 	fr := snapshot.NewFakeRunner()
 	upd := &updater.Updater{Docker: stub, Snapshots: snapshot.NewZFS(fr), MountTable: &detect.MountTable{}, Logger: slog.Default()}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.Success || oc.Blocked {
 		t.Fatalf("resolved auto target must apply, got %+v", oc)
 	}
@@ -141,7 +143,8 @@ func TestApplyEligibleUpdates_NoSnapshotLabelsAppliesNormally(t *testing.T) {
 	}
 	results, stub := holdFixture(map[string]string{})
 	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
-	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	pinResults(t, st, results) // U10e: pinned and scanned, so eligible
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), scanGate(), api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.Success || oc.Blocked {
 		t.Fatalf("no snapshot request must apply normally, got %+v", oc)
 	}
