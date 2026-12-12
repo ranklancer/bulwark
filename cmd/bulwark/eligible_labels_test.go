@@ -4,8 +4,10 @@ import (
 	"testing"
 	"time"
 
+	"github.com/ranklancer/bulwark/internal/cve"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/ranklancer/bulwark/internal/verify"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -21,11 +23,11 @@ func TestApplyEligibility_LabelProblemsHold(t *testing.T) {
 	if err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: "web", RegistryDigest: r.RegistryDigest}, Decision: store.DecisionApproved, DecidedAt: time.Now().UTC()}); err != nil {
 		t.Fatal(err)
 	}
-	if tier, why := applyEligibility(r, st, nil); tier != tierPinned {
+	if tier, why := applyEligibility(r, st, scanGate()); tier != tierPinned {
 		t.Fatalf("baseline approved SAFE result should be pinned, got %v (%s)", tier, why)
 	}
 	r.LabelProblems = []string{"bulwark.typo is not a recognized label"}
-	if tier, _ := applyEligibility(r, st, nil); tier != tierHold {
+	if tier, _ := applyEligibility(r, st, scanGate()); tier != tierHold {
 		t.Fatal("container with label problems must be held")
 	}
 }
@@ -70,5 +72,14 @@ func pinResults(t *testing.T, st *store.Store, results []scanner.Result) {
 		}); err != nil {
 			t.Fatal(err)
 		}
+	}
+}
+
+// scanGate is a trust gate that runs a blocking vulnerability scan with a
+// clean result: the minimum under decision C for anything to auto-apply.
+func scanGate() *verify.Gate {
+	return &verify.Gate{
+		Policy: verify.Policy{Enabled: true, Vuln: verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh}},
+		Vulns:  &faultyVulnSource{},
 	}
 }

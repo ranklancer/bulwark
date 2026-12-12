@@ -77,7 +77,7 @@ func TestAttachVerifyGate(t *testing.T) {
 		if g != nil || u.Verify != nil {
 			t.Fatal("must not wire a gate when verification is explicitly off")
 		}
-		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "NO trust check") {
+		if !strings.Contains(logs.String(), "level=WARN") || !strings.Contains(logs.String(), "NOTHING will auto-apply") {
 			t.Fatalf("explicit verify off with --apply must log a loud warning, got %q", logs.String())
 		}
 	})

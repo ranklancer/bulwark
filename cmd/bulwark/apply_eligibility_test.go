@@ -12,6 +12,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/cve"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/registry"
@@ -75,12 +76,15 @@ func approveAt(t *testing.T, st *store.Store, name, digest string, at time.Time)
 }
 
 func signingGate(verified bool) *verify.Gate {
-	return &verify.Gate{
+	g := &verify.Gate{
 		Policy: verify.Policy{Enabled: true, Signature: verify.SignaturePolicy{
 			Mode: verify.ModeBlock, Identities: []verify.Identity{{SANRegexp: "^https://example\\.com/.+$"}},
 		}},
 		Signature: &verify.FakeSignatureVerifier{Result: verify.SignatureResult{Evaluated: true, Verified: verified}},
 	}
+	g.Policy.Vuln = verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh}
+	g.Vulns = &faultyVulnSource{}
+	return g
 }
 
 // Acceptance: an unsigned, unpinned SAFE update with the default config is
@@ -121,7 +125,7 @@ func TestU10e_RolledBackDigestHeldUntilReapproved(t *testing.T) {
 	results := []scanner.Result{u10eResult(types.RiskSafe)}
 	ctx := context.Background()
 
-	out := applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), nil, api.NewMetrics(), nil)
+	out := applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.RolledBack {
 		t.Fatalf("cycle 1 must roll back, got %+v", oc)
 	}
@@ -133,7 +137,7 @@ func TestU10e_RolledBackDigestHeldUntilReapproved(t *testing.T) {
 		t.Fatalf("rollback must be remembered, got %+v %v", rec, err)
 	}
 
-	out = applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), nil, api.NewMetrics(), nil)
+	out = applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
 	if len(out) != 0 || atomic.LoadInt32(&stub.pulls) != 1 {
 		t.Fatalf("cycle 2 must not retry the rolled-back digest: out=%+v pulls=%d", out, stub.pulls)
 	}
@@ -141,7 +145,7 @@ func TestU10e_RolledBackDigestHeldUntilReapproved(t *testing.T) {
 	approveAt(t, st, "sonarr", u10eDigest, rec.FailedAt.Add(time.Second))
 	stub.startupHealth = docker.HealthHealthy
 	stub.containers["old-id"] = sampleUpdaterInspect("old-id", "sonarr", "lscr.io/linuxserver/sonarr:4.0.10-ls45")
-	out = applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), nil, api.NewMetrics(), nil)
+	out = applyEligibleUpdates(ctx, results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
 	if _, ok := out["sonarr"]; !ok || atomic.LoadInt32(&stub.pulls) != 2 {
 		t.Fatalf("after re-approval the digest must be applied again: out=%+v pulls=%d", out, stub.pulls)
 	}
@@ -156,8 +160,8 @@ func TestU10e_FailedPullHeldDespiteOlderApproval(t *testing.T) {
 	stub.failPull = true
 	upd := u10eUpdater(stub)
 	results := []scanner.Result{u10eResult(types.RiskReview)}
-	applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), nil, api.NewMetrics(), nil)
-	tier, why := applyEligibility(results[0], st, nil)
+	applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	tier, why := applyEligibility(results[0], st, scanGate())
 	if tier != tierHold || !strings.Contains(why, "approve it again") {
 		t.Fatalf("want a hold asking for re-approval, got %v %q", tier, why)
 	}
@@ -283,11 +287,11 @@ func TestU10e_LatestDecisionAcrossKeys(t *testing.T) {
 	if err := st.RecordDecision(store.ApprovalRecord{ApprovalKey: store.ApprovalKey{ContainerID: "old-id", RegistryDigest: u10eDigest}, Decision: store.DecisionRejected, DecidedAt: old}); err != nil {
 		t.Fatal(err)
 	}
-	if tier, _ := applyEligibility(r, st, nil); tier != tierHold {
+	if tier, _ := applyEligibility(r, st, scanGate()); tier != tierHold {
 		t.Fatal("rejected by ID key must hold")
 	}
 	approveAt(t, st, "sonarr", u10eDigest, old.Add(time.Minute))
-	if tier, _ := applyEligibility(r, st, nil); tier != tierPinned {
+	if tier, _ := applyEligibility(r, st, scanGate()); tier != tierPinned {
 		t.Fatal("the newer name-keyed approval must win")
 	}
 }
@@ -327,11 +331,11 @@ func TestU10e_UnrecordedFailureBackstop(t *testing.T) {
 	r := u10eResult(types.RiskSafe)
 	r.Container.Name, r.RegistryDigest = "lidarr", digest
 	unrecordedFailures.add(store.FailedApplyKey{ContainerName: "lidarr", RegistryDigest: digest}, time.Now().UTC(), true)
-	if tier, why := applyEligibility(r, st, nil); tier != tierHold || !strings.Contains(why, "rolled back") {
+	if tier, why := applyEligibility(r, st, scanGate()); tier != tierHold || !strings.Contains(why, "rolled back") {
 		t.Fatalf("an unrecorded failure must still hold in this process, got %v %q", tier, why)
 	}
 	approveAt(t, st, "lidarr", digest, time.Now().UTC().Add(time.Second))
-	if tier, _ := applyEligibility(r, st, nil); tier != tierPinned {
+	if tier, _ := applyEligibility(r, st, scanGate()); tier != tierPinned {
 		t.Fatal("re-approval after the failure must release it")
 	}
 }
@@ -346,5 +350,24 @@ func TestU10e_HeldAfterFailureKeepsNotifying(t *testing.T) {
 	ev := []notifier.Event{{Container: "sonarr", RegistryDigest: u10eDigest, Action: types.ActionNeedsReview}}
 	if kept, _ := filterByApproval(st, ev, nil, quietLogger()); len(kept) != 1 {
 		t.Fatal("a digest held after failure must keep notifying until re-approved")
+	}
+}
+
+// Decision C, "scan every update": without a blocking vulnerability scan,
+// nothing auto-applies, approved or not, and the hold names the fix.
+func TestU10e_NoScannerHoldsEvenPinned(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
+	noScan := &verify.Gate{Policy: verify.Policy{Enabled: true, Signature: verify.SignaturePolicy{Mode: verify.ModeBlock}}}
+	for name, g := range map[string]*verify.Gate{"verify off": nil, "no vuln axis": noScan, "signed but unscanned": func() *verify.Gate {
+		g := signingGate(true)
+		g.Policy.Vuln = verify.VulnPolicy{}
+		return g
+	}()} {
+		for _, level := range []types.RiskLevel{types.RiskSafe, types.RiskReview} {
+			if tier, why := applyEligibility(u10eResult(level), st, g); tier != tierHold || !strings.Contains(why, "vulnerability scan") {
+				t.Fatalf("%s/%v: want a hold naming the missing scanner, got %v %q", name, level, tier, why)
+			}
+		}
 	}
 }

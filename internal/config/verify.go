@@ -348,7 +348,7 @@ func (c *Config) VerifyWarnings() []string {
 		w = append(w, "verify.signature: mode=block with no identities or key trusts no publisher; every update stays REVIEW until a human approves (pins) its digest")
 	}
 	if vm, _ := c.vulnAxis(); vm != verify.ModeBlock {
-		w = append(w, "verify.vuln: no blocking vulnerability scan (set verify.vuln.block_threshold and security.cve_source); an approved (pinned) update is applied on the strength of the human review alone")
+		w = append(w, "verify.vuln: no blocking vulnerability scan configured, so NOTHING will auto-apply (approved or not) and --apply only notifies; set verify.vuln.block_threshold and security.cve_source to scan every update")
 	}
 	if c.provenanceMode() == verify.ModeBlock && strings.TrimSpace(c.Verify.Provenance.BuilderID) == "" {
 		w = append(w, "verify.provenance: mode=block with an empty builder_id cannot pass and was degraded to warn; populate builder_id to enforce (an internal note)")
@@ -371,7 +371,7 @@ func (c *Config) ApplyVerifyDefaults(apply bool) (warning string, err error) {
 	}
 	if !c.Verify.Enabled {
 		if c.Verify.enabledWritten {
-			return "verify.enabled is false while --apply is set: NO trust check (signature, vulnerability) runs before an update is applied. Only updates a human approved (pinned) will auto-apply; SAFE updates stay REVIEW. Remove `verify.enabled: false` to scan every update.", nil
+			return "verify.enabled is false while --apply is set: no update is scanned, so NOTHING will auto-apply (approved or not); --apply only notifies. Remove `verify.enabled: false` and configure a blocking vulnerability scan to auto-apply.", nil
 		}
 		c.Verify.Enabled = true
 	}

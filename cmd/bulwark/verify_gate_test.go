@@ -109,8 +109,10 @@ func TestApplyEligibleUpdates_TrustGateWarnProceedsAndAudits(t *testing.T) {
 				Mode:       verify.ModeWarn,
 				Identities: []verify.Identity{{SANRegexp: ".*"}},
 			},
+			Vuln: verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh},
 		},
 		Signature: &verify.FakeSignatureVerifier{Result: verify.SignatureResult{Verified: false}},
+		Vulns:     &faultyVulnSource{},
 	}
 
 	// A stub Docker client lets the apply proceed (warn never holds) without a

@@ -126,6 +126,7 @@ func TestScanApply_VerifyEnabled_UsesDigestPinnedRef(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -407,6 +408,7 @@ func TestScanApply_SelfPinningLoop_SecondCycleTargetsFreshDigest(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer

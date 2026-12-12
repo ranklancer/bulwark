@@ -78,7 +78,7 @@ func TestApplyVerifyDefaults_ExplicitOffWarns(t *testing.T) {
 	if c.Verify.Enabled {
 		t.Fatal("an explicit verify.enabled: false must be honoured")
 	}
-	if !strings.Contains(w, "NO trust check") || !strings.Contains(w, "approved (pinned)") {
+	if !strings.Contains(w, "NOTHING will auto-apply") {
 		t.Fatalf("want a loud warning naming the consequence, got %q", w)
 	}
 }

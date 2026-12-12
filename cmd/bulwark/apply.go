@@ -10,6 +10,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/ranklancer/bulwark/internal/cve"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/scanner"
@@ -348,6 +349,8 @@ const (
 //   - Failure or approval state that cannot be read: hold (fail closed).
 //   - A human rejected the digest: hold (even a signed SAFE update).
 //   - The digest failed before: hold, unless approved again after the failure.
+//   - No blocking vulnerability scan on the gate: hold. "Scan every update"
+//     comes first; without a scanner --apply only notifies.
 //   - Approved (SAFE or REVIEW): pinned.
 //   - SAFE, unapproved, and the gate can verify signatures in block mode
 //     against a trusted identity or key: signed (still subject to the gate).
@@ -386,6 +389,11 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 		return tierHold, "rejected by a human" // a veto holds even a signed SAFE update
 	}
 	approved := dec != nil && dec.Decision == store.DecisionApproved
+	if (approved || level == types.RiskSafe) && !vulnScanActive(gate) {
+		// "Scan every update": nothing auto-applies unless a blocking
+		// vulnerability scan runs on it. Without one, --apply only notifies.
+		return tierHold, "no blocking vulnerability scan configured (verify.vuln.block_threshold + security.cve_source); --apply only notifies"
+	}
 	if failed != nil {
 		if approved && dec.DecidedAt.After(failed.FailedAt) {
 			return tierPinned, ""
@@ -459,6 +467,17 @@ func latestDecision(r scanner.Result, st *store.Store) (*store.ApprovalRecord, e
 	default:
 		return byName, nil
 	}
+}
+
+// vulnScanActive reports whether the gate runs a blocking vulnerability scan
+// on every candidate. A configured axis whose source is missing or errors
+// blocks the apply (fail closed), so this only needs the policy.
+func vulnScanActive(gate *verify.Gate) bool {
+	if gate == nil || !gate.Policy.Enabled {
+		return false
+	}
+	v := gate.Policy.Vuln
+	return v.Mode == verify.ModeBlock && v.BlockThreshold != cve.SeverityUnknown
 }
 
 // signatureGateActive reports whether the gate can VERIFY a trusted signature

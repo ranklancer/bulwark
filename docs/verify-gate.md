@@ -68,6 +68,9 @@ inert.
 
 With `--apply`, an update auto-applies only when **all** of these hold:
 
+0. The gate runs a blocking vulnerability scan on it (`verify.vuln.block_threshold`
+   plus `security.cve_source`). Without one, nothing auto-applies, approved or
+   not, and `--apply` only notifies; the daemon says so at startup.
 1. It is SAFE or REVIEW (BREAKING never auto-applies), its `bulwark.*` labels
    are usable, and it has a registry digest.
 2. Either a human approved (pinned) that exact digest with `bulwark queue
@@ -88,10 +91,6 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    registry error also needs a re-approval. Until re-approved, the update keeps
    notifying as "needs review".
 
-With no blocking vulnerability axis configured (`verify.vuln.block_threshold`
-plus `security.cve_source`), a pinned update is applied on the strength of the
-human review alone; the daemon logs a startup advisory saying so.
-
 Everything else stays REVIEW and is reported as "needs review". `--apply`
 without a data dir applies nothing, because nothing can be pinned or
 remembered.
@@ -101,8 +100,8 @@ remembered.
 The `verify:` block (see `configs/bulwark.example.yaml`):
 
 - `enabled` (bool) — master switch. Unset: on with `--apply`, off otherwise.
-  An explicit `false` with `--apply` runs no trust check (only pinned updates
-  apply) and logs a loud startup warning.
+  An explicit `false` with `--apply` scans nothing, so nothing auto-applies;
+  the daemon logs a loud startup warning.
 - `signature.mode` (`off`|`warn`|`block`) — defaults to `block`. `block` with
   no identity and no key is valid: no publisher is trusted, so every update
   waits for a human pin (a startup advisory says so).
@@ -230,8 +229,9 @@ in `block` mode does.
 
 Recommended rollout:
 
-1. **Start pinned-only.** Run `--apply` with the default verify block and,
-   ideally, a blocking vulnerability axis. Approve updates as they arrive.
+1. **Start pinned-only.** Run `--apply` with the default verify block and a
+   blocking vulnerability axis (required for any auto-apply). Approve updates
+   as they arrive.
    To learn which publishers sign (and their SAN/OIDC issuer), run
    `cosign verify` by hand or set `signature.mode: warn` with candidate
    identities and a pinned cosign, then read the `apply.would_block` telemetry.

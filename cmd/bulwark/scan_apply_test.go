@@ -147,6 +147,7 @@ func TestScanApply_SafeUpdate_AppliesAndAdjustsAction(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -205,6 +206,7 @@ func TestScanApply_BreakingDoesNotApply(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -246,6 +248,7 @@ func TestScanApply_ReviewWithoutApprovalDoesNotApply(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -316,6 +319,7 @@ func TestScanApply_ReviewWithApprovalApplies(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -361,6 +365,7 @@ func TestScanApply_DryRunRecordsNoMutation(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 
@@ -445,6 +450,7 @@ func TestScanApply_HealthFailureRollsBack(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -561,6 +567,7 @@ func TestScanApply_ComposeStack_AppliesDepsBeforeDependents(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -609,6 +616,7 @@ func TestScanApply_ComposeStack_StopsOnFailure_PeerStackSkipped(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer
@@ -763,6 +771,7 @@ func TestScanApply_ComposeStack_FailureDoesNotBlockOtherStacks(t *testing.T) {
 		Notifiers: []notifier.Notifier{rec},
 		Store:     st,
 		Updater:   upd,
+		Gate:      scanGate(),
 		Now:       func() time.Time { return time.Date(2026, 5, 1, 9, 0, 0, 0, time.UTC) },
 	}
 	var stdout, stderr bytes.Buffer

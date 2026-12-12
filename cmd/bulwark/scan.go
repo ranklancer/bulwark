@@ -38,6 +38,7 @@ type scanDeps struct {
 	Notifiers    []notifier.Notifier    // overrides FromConfig when non-nil
 	Store        *store.Store           // overrides --data-dir when non-nil
 	Updater      *updater.Updater       // overrides Updater construction when --apply is set
+	Gate         *verify.Gate           // with Updater: the deploy-time gate (tests); production builds it via attachVerifyGate
 	DigestBuffer *notifier.DigestBuffer // optional digest buffer for tests; production wiring happens in `bulwark run`
 	Now          func() time.Time       // for deterministic dedup tests; defaults to time.Now
 }
@@ -225,6 +226,7 @@ Flags:`)
 			verifyGate = g
 		} else if deps.Updater != nil {
 			upd = deps.Updater
+			verifyGate = deps.Gate
 		} else {
 			return errors.New("scan: --apply requires a real Docker client; pass --docker-host or run inside a container with the socket mounted")
 		}

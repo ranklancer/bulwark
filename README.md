@@ -135,13 +135,15 @@ daemon then logs a loud warning) and evaluated at the reconcile chokepoint, so
 nothing applies without passing it.
 
 **What auto-applies with `--apply`.** An update auto-applies only when the
-gate passes it **and** either a human approved (pinned) that exact digest with
+gate ran a blocking vulnerability scan on it and passed it **and** either a human approved (pinned) that exact digest with
 `bulwark queue approve`, or it is SAFE and its signature verified against a
 trusted identity or key in `block` mode. Everything else stays REVIEW. A pin
 stands in for the publisher's signature, so images whose publishers don't sign
 still update after review; the vulnerability and provenance axes still apply.
 A digest that failed or rolled back is remembered and is not retried until a
-human approves it again. BREAKING never auto-applies.
+human approves it again. Without a configured scanner (`verify.vuln` plus
+`security.cve_source`) nothing auto-applies and `--apply` only notifies.
+BREAKING never auto-applies.
 
 Trust is evaluated on two axes, and both are **fail-closed** — an axis that
 cannot be evaluated blocks rather than passes:
@@ -422,7 +424,7 @@ and migration notes: **[`docs/secrets.md`](docs/secrets.md)**.
 
 ```yaml
 verify:
-  # enabled: unset = on with --apply. false = no trust check (loud startup warning).
+  # enabled: unset = on with --apply. false = nothing scanned, nothing auto-applies (loud warning).
   signature:
     mode: block                  # off | warn | block  (default: block; no identity/key = trust no publisher)
     verifier: cosign             # cosign (default); sigstore-go is experimental & rejected at startup
