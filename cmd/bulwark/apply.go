@@ -258,6 +258,12 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			RolledBack: res.RolledBack,
 			Err:        res.Err,
 		}
+		if res.VerifyBlocked {
+			// The updater's own verify-before-pull refused the image: nothing
+			// was touched. Report it as a hold (deduped), not a failure alarm.
+			oc.Blocked = true
+			oc.HoldReason = "verify-before-pull: " + notifier.FailureReason(res.Err)
+		}
 		ev := store.AuditEvent{
 			Container: r.Container.Name,
 			Image:     r.Container.Image,

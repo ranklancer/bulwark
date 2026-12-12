@@ -542,3 +542,26 @@ func TestU10e_RejectedFailedDependencyKeepsStackSkipped(t *testing.T) {
 		t.Fatalf("want a failed hold naming the reject, got %v %q", tier, why)
 	}
 }
+
+// Merge review: a verify-before-pull refusal touched nothing, so it is a
+// deduped hold, not a repeated "Update FAILED" alarm, and not a failure record.
+func TestU10e_VerifyBeforePullRefusalIsAHold(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	approveAt(t, st, "sonarr", u10eDigest, time.Now().UTC())
+	stub := u10eStub(docker.HealthHealthy)
+	upd := u10eUpdater(stub)
+	upd.Verify = &verify.Gate{Policy: verify.Policy{Enabled: true, Vuln: verify.VulnPolicy{Mode: verify.ModeBlock, BlockThreshold: cve.SeverityHigh}}, Vulns: highVulnSource{}}
+	out := applyEligibleUpdates(context.Background(), []scanner.Result{u10eResult(types.RiskSafe)}, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
+	oc := out["sonarr"]
+	if !oc.Blocked || !strings.HasPrefix(oc.HoldReason, "verify-before-pull") || stub.pulls != 0 {
+		t.Fatalf("want a verify-before-pull hold, got %+v pulls=%d", oc, stub.pulls)
+	}
+	events := notifier.EventsFromScan([]scanner.Result{u10eResult(types.RiskSafe)}, time.Now())
+	adjustEventActions(events, out)
+	if events[0].IsFailure() && events[0].Action != types.ActionBlocked {
+		t.Fatalf("must not be labelled a failure, got %v", events[0].Action)
+	}
+	if rec, _ := st.LookupFailedApply(store.FailedApplyKey{ContainerName: "sonarr", RegistryDigest: u10eDigest}); rec != nil {
+		t.Fatal("a refusal before the pull is not a failure of the update")
+	}
+}
