@@ -414,3 +414,18 @@ func TestCaptureLockfileOnlyNotImplemented(t *testing.T) {
 		t.Fatalf("lockfile-only must be rejected as not implemented: %v", err)
 	}
 }
+
+// U10c: hooks_root must be absolute and must not be "/" (which would allow
+// any executable), so a bad value fails at startup, not at the first hook.
+func TestLoad_HooksRootValidated(t *testing.T) {
+	for _, bad := range []string{"hooks", "./hooks", "/", "//"} {
+		if _, err := Load(writeTemp(t, "hooks:\n  hooks_root: \""+bad+"\"\n")); err == nil {
+			t.Errorf("hooks_root %q must be refused", bad)
+		}
+	}
+	for _, good := range []string{"", "/hooks", "/etc/bulwark/hooks"} {
+		if _, err := Load(writeTemp(t, "hooks:\n  hooks_root: \""+good+"\"\n")); err != nil {
+			t.Errorf("hooks_root %q: unexpected error %v", good, err)
+		}
+	}
+}

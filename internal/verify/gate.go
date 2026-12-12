@@ -6,6 +6,7 @@ import (
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/cve"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // Gate is the deploy-time trust engine. It composes the signature and
@@ -21,7 +22,7 @@ type Gate struct {
 // Input is one image about to be applied.
 type Input struct {
 	PinnedRef string            // digest-pinned reference the daemon will deploy
-	Labels    map[string]string // container labels (break-glass lives here)
+	Labels    map[string]string // operator-set container labels (break-glass lives here); never image-baked ones
 }
 
 // Evaluate runs the enabled axes and returns a Verdict.
@@ -156,14 +157,15 @@ func (g Gate) Evaluate(ctx context.Context, in Input) Verdict {
 		if ok {
 			v.BreakGlass = &bg
 			v.Decision = DecisionBreakGlass
-			exp := "no expiry"
-			if !bg.Expires.IsZero() {
-				exp = "expires " + bg.Expires.Format(time.RFC3339)
-			}
-			v.Reasons = append(v.Reasons, "break-glass override: "+bg.Reason+" ("+exp+")")
+			v.Reasons = append(v.Reasons, "break-glass override: "+bg.Reason+" (expires "+bg.Expires.Format(time.RFC3339)+")")
 		} else {
 			v.Decision = DecisionBlock
-			if bg.Reason != "" && bg.Expired {
+			switch {
+			case bg.NoExpiry:
+				v.Reasons = append(v.Reasons, "break-glass present but has no "+LabelBreakGlassExpires+" — blocking")
+			case bg.TooFar:
+				v.Reasons = append(v.Reasons, fmt.Sprintf("break-glass expiry is more than %d days ahead — blocking", int(types.MaxBreakGlassWindow.Hours()/24)))
+			case bg.Reason != "" && bg.Expired:
 				v.Reasons = append(v.Reasons, "break-glass present but expired — blocking")
 			}
 		}

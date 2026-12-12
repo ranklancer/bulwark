@@ -159,8 +159,11 @@ func TestScan_LabelEnableFalse_Skipped(t *testing.T) {
 	fd := &fakeDocker{
 		containers: []docker.Container{{
 			ID: "c1", Name: "sonarr", Image: "lscr.io/linuxserver/sonarr:4.0.10-ls45",
-			Labels: map[string]string{"bulwark.enable": "false"},
+			ImageID: "sha256:img",
+			Labels:  map[string]string{"bulwark.enable": "false"},
 		}},
+		// The running image carries no labels, so the opt-out is the operator's.
+		images: map[string]*docker.ImageInspect{"sha256:img": {}},
 	}
 	fr := &fakeRegistry{}
 	s := newScanner(t, fd, fr, nil)

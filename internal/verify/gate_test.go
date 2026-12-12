@@ -131,10 +131,17 @@ func TestEvaluate_VulnSourceError_FailsClosed(t *testing.T) {
 }
 
 func TestEvaluate_BreakGlass_ConvertsBlockToOverride(t *testing.T) {
-	g := Gate{Policy: Policy{Enabled: true, Signature: sigBlockPolicy()}, Signature: untrustedVerifier()}
+	g := Gate{
+		Policy:    Policy{Enabled: true, Signature: sigBlockPolicy()},
+		Signature: untrustedVerifier(),
+		Now:       func() time.Time { return time.Date(2026, 7, 6, 0, 0, 0, 0, time.UTC) },
+	}
 	in := Input{
 		PinnedRef: "repo@sha256:abc",
-		Labels:    map[string]string{LabelBreakGlass: "hotfix: vendor image not yet signed"},
+		Labels: map[string]string{
+			LabelBreakGlass:        "hotfix: vendor image not yet signed",
+			LabelBreakGlassExpires: "2026-07-07T00:00:00Z",
+		},
 	}
 	v := g.Evaluate(context.Background(), in)
 	if v.Decision != DecisionBreakGlass || !v.Allowed() {
@@ -161,6 +168,28 @@ func TestEvaluate_BreakGlassExpired_StaysBlocked(t *testing.T) {
 	v := g.Evaluate(context.Background(), in)
 	if v.Decision != DecisionBlock {
 		t.Fatalf("expired break-glass must stay blocked, got %s", v.Decision)
+	}
+}
+
+// U10c: a break-glass with no expiry is refused, and says why.
+func TestEvaluate_BreakGlassWithoutExpiry_StaysBlocked(t *testing.T) {
+	g := Gate{Policy: Policy{Enabled: true, Signature: sigBlockPolicy()}, Signature: untrustedVerifier()}
+	in := Input{
+		PinnedRef: "repo@sha256:abc",
+		Labels:    map[string]string{LabelBreakGlass: "open-ended override"},
+	}
+	v := g.Evaluate(context.Background(), in)
+	if v.Decision != DecisionBlock || v.BreakGlass != nil {
+		t.Fatalf("break-glass without an expiry must stay blocked, got %s", v.Decision)
+	}
+	found := false
+	for _, r := range v.Reasons {
+		if strings.Contains(r, "no "+LabelBreakGlassExpires) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("block reason must name the missing expiry, got %v", v.Reasons)
 	}
 }
 

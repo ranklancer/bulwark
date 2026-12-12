@@ -236,12 +236,20 @@ type imageInspect struct {
 	ID          string   `json:"Id"`
 	RepoTags    []string `json:"RepoTags"`
 	RepoDigests []string `json:"RepoDigests"`
+	Config      struct {
+		Labels map[string]string `json:"Labels"`
+	} `json:"Config"`
 }
 
 func (i imageInspect) normalize() *ImageInspect {
+	labels := make(map[string]string, len(i.Config.Labels))
+	for k, v := range i.Config.Labels {
+		labels[k] = v
+	}
 	return &ImageInspect{
 		ID:          i.ID,
 		RepoTags:    append([]string(nil), i.RepoTags...),
 		RepoDigests: append([]string(nil), i.RepoDigests...),
+		Labels:      labels,
 	}
 }
