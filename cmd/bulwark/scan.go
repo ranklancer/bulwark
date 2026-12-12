@@ -400,7 +400,7 @@ func probeSnapshotTool(ctx context.Context, name, resticPasswordFile string) err
 		return nil
 	}
 	if name == "restic" {
-		f, err := os.Open(resticPasswordFile)
+		f, err := os.Open(resticPasswordFile) // #nosec G304 G703 -- operator-configured restic password_file path; opened only to prove readability, never read
 		if err != nil {
 			return fmt.Errorf("snapshots.backend=restic: snapshots.restic.password_file is not readable: %v", errors.Unwrap(err))
 		}
