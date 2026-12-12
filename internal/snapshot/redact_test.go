@@ -18,7 +18,7 @@ const (
 	testUser     = "bulwark-backup"
 	testPassword = "not-a-real-pw%40with%2Fslash"
 	testPwPlain  = "not-a-real-pw@with/slash" // testPassword, percent-decoded
-	testRepo     = "rest:https://" + testUser + ":" + testPassword + "@backup.example.com:8000/repo"
+	testRepo     = "rest:https://" + testUser + ":" + testPassword + "@example.com:8000/repo"
 )
 
 // assertNoCredential fails if s contains any form of the test credential.
@@ -38,13 +38,13 @@ func TestRedactArgs(t *testing.T) {
 		want []string
 	}{
 		{"restic repo url", []string{"--repo", testRepo, "--password-file", "/run/secrets/restic", "snapshots"},
-			[]string{"--repo", "rest:https://***@backup.example.com:8000/repo", "--password-file", "/run/secrets/restic", "snapshots"}},
-		{"url with unencoded @ and /", []string{"s3:https://AKIDEXAMPLE:a/b@c@s3.example.com/bucket"},
-			[]string{"s3:https://***@s3.example.com/bucket"}},
-		{"user-only userinfo (token as user)", []string{"https://tok3n@git.example.com/r"},
-			[]string{"https://***@git.example.com/r"}},
-		{"sftp form has no secret", []string{"sftp:user@host.example.com:/srv/restic"},
-			[]string{"sftp:user@host.example.com:/srv/restic"}},
+			[]string{"--repo", "rest:https://***@example.com:8000/repo", "--password-file", "/run/secrets/restic", "snapshots"}},
+		{"url with unencoded @ and /", []string{"s3:https://AKIDEXAMPLE:a/b@c@example.com/bucket"},
+			[]string{"s3:https://***@example.com/bucket"}},
+		{"user-only userinfo (token as user)", []string{"https://tok3n@example.com/r"},
+			[]string{"https://***@example.com/r"}},
+		{"sftp form has no secret", []string{"sftp:user@example.com:/srv/restic"},
+			[]string{"sftp:user@example.com:/srv/restic"}},
 		{"password flag, separate value", []string{"--password", "hunter-two", "x"},
 			[]string{"--password", "***", "x"}},
 		{"password flag, inline value", []string{"--password=hunter-two"}, []string{"--password=***"}},
@@ -61,8 +61,8 @@ func TestRedactArgs(t *testing.T) {
 			[]string{"rclone::sftp,host=h.example.com,user=u,pass=***:/srv"}},
 		{"-o option", []string{"-o", "s3.secret-key=ZZZ", "-o", "s3.region=x"},
 			[]string{"-o", "s3.secret-key=***", "-o", "s3.region=x"}},
-		{"whitespace in userinfo", []string{"rest:https://u:pa ss\nword@h.example.com/"},
-			[]string{"rest:https://***@h.example.com/"}},
+		{"whitespace in userinfo", []string{"rest:https://u:pa ss\nword@example.com/"},
+			[]string{"rest:https://***@example.com/"}},
 		{"boolean sensitive switch keeps next arg", []string{"--insecure-no-password", "backup", "/srv"},
 			[]string{"--insecure-no-password", "backup", "/srv"}},
 	}
@@ -85,14 +85,14 @@ func TestScrubRemovesEchoedSecrets(t *testing.T) {
 	if strings.Contains(got, "hunter-two") {
 		t.Errorf("scrub kept flag secret: %s", got)
 	}
-	if !strings.Contains(got, "backup.example.com") {
+	if !strings.Contains(got, "example.com:8000") {
 		t.Errorf("scrub removed non-secret context: %s", got)
 	}
 }
 
 func TestScrubDoesNotMangleNonSecrets(t *testing.T) {
 	// A short user-only userinfo is not a secret; "backup" must survive.
-	_, secrets := redactArgs([]string{"--repo", "rest:https://backup@h.example.com/", "backup", "/srv"})
+	_, secrets := redactArgs([]string{"--repo", "rest:https://backup@example.com/", "backup", "/srv"})
 	got := scrub("restic backup /srv failed", secrets)
 	if got != "restic backup /srv failed" {
 		t.Errorf("scrub mangled non-secret text: %q", got)
@@ -101,7 +101,7 @@ func TestScrubDoesNotMangleNonSecrets(t *testing.T) {
 
 func TestScrubCatchesReencodedPassword(t *testing.T) {
 	// argv holds the raw '@'; the child prints the percent-encoded form.
-	_, secrets := redactArgs([]string{"rest:https://u:p@ss-word-x@h.example.com/"})
+	_, secrets := redactArgs([]string{"rest:https://u:p@ss-word-x@example.com/"})
 	got := scrub("auth failed for p%40ss-word-x and p@ss-word-x", secrets)
 	if strings.Contains(got, "ss-word-x") {
 		t.Errorf("scrub kept an encoded form of the password: %q", got)
@@ -131,7 +131,7 @@ func TestExecRunnerRedactsCredentials(t *testing.T) {
 	}
 	msg := err.Error()
 	assertNoCredential(t, "error", msg)
-	for _, want := range []string{"rest:https://***@backup.example.com:8000/repo", "/run/secrets/restic", "exit status 3"} {
+	for _, want := range []string{"rest:https://***@example.com:8000/repo", "/run/secrets/restic", "exit status 3"} {
 		if !strings.Contains(msg, want) {
 			t.Errorf("error lost useful context %q:\n%s", want, msg)
 		}
@@ -174,7 +174,7 @@ func TestResticErrorsNeverLeakRepoCredentials(t *testing.T) {
 			t.Fatalf("%s: expected error from failing restic", name)
 		}
 		assertNoCredential(t, name+" error", err.Error())
-		if !strings.Contains(err.Error(), "backup.example.com") {
+		if !strings.Contains(err.Error(), "example.com:8000") {
 			t.Errorf("%s: error lost the repository host: %v", name, err)
 		}
 		logger.Warn("snapshot failed", "op", name, "err", err)
