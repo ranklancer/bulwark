@@ -56,9 +56,19 @@ func TestRedactArgs(t *testing.T) {
 		{"plain args untouched", []string{"snapshot", "-r", "tank/data@bulwark-x"}, []string{"snapshot", "-r", "tank/data@bulwark-x"}},
 		{"dangling sensitive flag", []string{"--password"}, []string{"--password"}},
 		{"rclone on-the-fly remote", []string{"--repo", "rclone::s3,access_key_id=AKIDEXAMPLE,secret_access_key=SEKRIT:bucket"},
-			[]string{"--repo", "rclone::s3,access_key_id=***,secret_access_key=***:bucket"}},
+			[]string{"--repo", "rclone::s3,***:bucket"}},
 		{"rclone sftp pass", []string{"rclone::sftp,host=h.example.com,user=u,pass=OBSC:/srv"},
-			[]string{"rclone::sftp,host=h.example.com,user=u,pass=***:/srv"}},
+			[]string{"rclone::sftp,***:/srv"}},
+		{"rclone quoted value with , and :", []string{`rclone::s3,secret_access_key="ab,cd:ef":bucket`},
+			[]string{"rclone::s3,***:bucket"}},
+		{"rclone single-quoted value", []string{`rclone::s3,secret_access_key='QQ:RR':bucket`},
+			[]string{"rclone::s3,***:bucket"}},
+		{"rclone azure sas url", []string{`rclone::azureblob,sas_url="https://example.com/c?sv=2020&sig=SIGSECRET":path`},
+			[]string{"rclone::azureblob,***:path"}},
+		{"rclone without closing colon", []string{"rclone::s3,secret_access_key=SEKRIT"},
+			[]string{"rclone::s3,***"}},
+		{"query string token after &", []string{"https://example.com/c?a=1&token=QSECRET&sig=SIGSECRET"},
+			[]string{"https://example.com/c?a=1&token=***&sig=***"}},
 		{"-o option", []string{"-o", "s3.secret-key=ZZZ", "-o", "s3.region=x"},
 			[]string{"-o", "s3.secret-key=***", "-o", "s3.region=x"}},
 		{"whitespace in userinfo", []string{"rest:https://u:pa ss\nword@example.com/"},
@@ -96,6 +106,23 @@ func TestScrubDoesNotMangleNonSecrets(t *testing.T) {
 	got := scrub("restic backup /srv failed", secrets)
 	if got != "restic backup /srv failed" {
 		t.Errorf("scrub mangled non-secret text: %q", got)
+	}
+}
+
+func TestScrubIgnoresShortBareSecrets(t *testing.T) {
+	shown, secrets := redactArgs([]string{"rest:https://u:e@example.com/", "backup", "/srv/eee"})
+	got := scrub(strings.Join(shown, " ")+" — Fatal: repository locked", secrets)
+	want := "rest:https://***@example.com/ backup /srv/eee — Fatal: repository locked"
+	if got != want {
+		t.Errorf("short password mangled the message:\n got %q\nwant %q", got, want)
+	}
+}
+
+func TestScrubRemovesEchoedRcloneSecret(t *testing.T) {
+	_, secrets := redactArgs([]string{`rclone::s3,secret_access_key="ab,cd:ef-SEKRIT":bucket`})
+	got := scrub(`rclone: auth failed with key ab,cd:ef-SEKRIT`, secrets)
+	if strings.Contains(got, "SEKRIT") {
+		t.Errorf("echoed rclone secret survived: %q", got)
 	}
 }
 

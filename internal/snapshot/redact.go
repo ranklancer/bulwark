@@ -4,6 +4,7 @@ import (
 	"net/url"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 )
 
@@ -26,10 +27,45 @@ var argUserinfo = regexp.MustCompile(`(?s)([A-Za-z][A-Za-z0-9+.\-]*://)(.*)@`)
 // --name=value; the whole value is taken, whatever it contains.
 var wholeAssign = regexp.MustCompile(`(?s)^(-{0,2}[A-Za-z_][A-Za-z0-9_.\-]*)=(.*)$`)
 
-// innerAssign matches key=value pairs embedded in a larger argument, as in an
-// rclone on-the-fly remote (rclone::s3,access_key_id=X,secret_access_key=Y:b)
-// or a -o option. The value ends at the next ',', ':' or whitespace.
-var innerAssign = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.\-]*)=([^,:\s]*)`)
+// innerAssign matches key=value pairs embedded in a larger argument, as in a
+// -o option or a URL query string. A quoted value runs to its closing quote;
+// an unquoted one ends at ',', ':', '&', ';' or whitespace.
+var innerAssign = regexp.MustCompile(`([A-Za-z_][A-Za-z0-9_.\-]*)=("[^"]*"|'[^']*'|[^,:&;\s]*)`)
+
+// rcloneOnTheFly matches the start of a restic rclone repository that uses an
+// rclone on-the-fly remote: rclone::backend,key=value,...:path.
+var rcloneOnTheFly = regexp.MustCompile(`rclone::[A-Za-z0-9_\-]+,`)
+
+// redactRclone replaces the whole parameter list of an rclone on-the-fly
+// remote, up to the unquoted ':' that ends it, because rclone parameters carry
+// credentials under backend-specific names (secret_access_key, pass, sas_url)
+// and values may be quoted and contain ',' or ':'. It returns the redacted
+// argument and the removed parameter text, or ok=false if there is none.
+func redactRclone(a string) (string, string, bool) {
+	loc := rcloneOnTheFly.FindStringIndex(a)
+	if loc == nil {
+		return a, "", false
+	}
+	start := loc[1]
+	end := len(a)
+	var quote byte
+	for i := start; i < len(a); i++ {
+		c := a[i]
+		switch {
+		case quote != 0 && c == quote:
+			quote = 0 // a doubled quote reopens on the next byte, which is equivalent
+		case quote != 0:
+		case c == '"' || c == '\'':
+			quote = c
+		case c == ':':
+			end = i
+		}
+		if end != len(a) {
+			break
+		}
+	}
+	return a[:start] + redacted + a[end:], a[start:end], true
+}
 
 // sensitiveName reports whether a flag or variable name names a secret value.
 // Names ending in "file" (--password-file, RESTIC_PASSWORD_FILE) name a path,
@@ -39,7 +75,7 @@ func sensitiveName(name string) bool {
 	if strings.HasSuffix(n, "file") {
 		return false
 	}
-	for _, w := range []string{"pass", "secret", "token", "key", "auth", "credential"} {
+	for _, w := range []string{"pass", "secret", "token", "key", "auth", "credential", "sas", "sig"} {
 		if strings.Contains(n, w) {
 			return true
 		}
@@ -82,6 +118,15 @@ func redactArgs(args []string) ([]string, []string) {
 			out[i] = redacted
 			continue
 		}
+		if r, params, ok := redactRclone(a); ok {
+			secrets = append(secrets, params)
+			for _, m := range innerAssign.FindAllStringSubmatch(params, -1) {
+				if sensitiveName(m[1]) {
+					secrets = append(secrets, m[2], strings.Trim(m[2], `"'`))
+				}
+			}
+			a = r
+		}
 		secrets = append(secrets, userinfoSecrets(a)...)
 		a = argUserinfo.ReplaceAllString(a, "${1}"+redacted+"@")
 		a = innerAssign.ReplaceAllStringFunc(a, func(kv string) string {
@@ -89,7 +134,7 @@ func redactArgs(args []string) ([]string, []string) {
 			if !sensitiveName(m[1]) {
 				return kv
 			}
-			secrets = append(secrets, m[2])
+			secrets = append(secrets, m[2], strings.Trim(m[2], `"'`))
 			return m[1] + "=" + redacted
 		})
 		out[i] = a
@@ -119,7 +164,8 @@ func userinfoSecrets(arg string) []string {
 	}
 	var out []string
 	for _, c := range cands {
-		out = append(out, c, url.PathEscape(c), url.QueryEscape(c))
+		q := strconv.Quote(c)
+		out = append(out, c, url.PathEscape(c), url.QueryEscape(c), q[1:len(q)-1])
 		if dec, err := url.PathUnescape(c); err == nil {
 			out = append(out, dec)
 		}
@@ -127,13 +173,19 @@ func userinfoSecrets(arg string) []string {
 	return out
 }
 
+// minBareSecret is the shortest secret scrubbed as a bare substring of free
+// text. Replacing every "e" for a one-letter password would mangle the message
+// and its pattern would reveal the password; URL-form occurrences of a short
+// password are still removed by urlUserinfo.
+const minBareSecret = 4
+
 // scrub removes URL userinfo and every known secret from s. Secrets are
 // replaced longest first so a secret that contains another is removed whole.
 func scrub(s string, secrets []string) string {
 	s = urlUserinfo.ReplaceAllString(s, "${1}"+redacted+"@")
 	sorted := make([]string, 0, len(secrets))
 	for _, v := range secrets {
-		if v != "" {
+		if len(v) >= minBareSecret {
 			sorted = append(sorted, v)
 		}
 	}
