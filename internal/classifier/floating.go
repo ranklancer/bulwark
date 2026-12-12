@@ -38,38 +38,21 @@ func IsFloatingTag(tag string) bool {
 	if tag == "" {
 		return false // digest-pinned: nothing can float
 	}
-	v, ok := parseTag(tag)
-	if !ok {
-		return true
-	}
-	suffix := strings.ToLower(v.Prerelease + "." + v.Build)
-	toks := strings.FieldsFunc(suffix, func(r rune) bool {
-		return r == '-' || r == '.' || r == '_' || r == '+'
-	})
-	if strings.ContainsAny(tag[len(tag)-1:], "-._+") || (len(toks) == 0 && (v.Prerelease != "" || v.Build != "")) {
-		return true // a suffix of separators only is still unrecognised
-	}
-	for i, tok := range toks {
-		switch {
-		case numericTokenRE.MatchString(tok), numberedPreRE.MatchString(tok):
-		case barePreRE.MatchString(tok) && i+1 < len(toks) && numericTokenRE.MatchString(toks[i+1]):
-			// "beta.2": the number follows as its own token.
-		default:
-			return true
-		}
-	}
-	return false
+	return !preciseTagRE.MatchString(tag)
 }
 
-// Suffix tokens that keep a version tag precise: a number, a numbered
-// pre-release word ("rc1"), or a pre-release word followed by a numeric token
-// ("beta.2"). A bare "rc" or "beta" floats: publishers move such tags along
-// rc1, rc2, ...
-var (
-	numericTokenRE = regexp.MustCompile(`^\d+$`)
-	numberedPreRE  = regexp.MustCompile(`^(rc|alpha|beta|pre)\d+$`)
-	barePreRE      = regexp.MustCompile(`^(rc|alpha|beta|pre)$`)
-)
+// preciseTagRE is the whole grammar of a patch-precise tag: an optional
+// "v" or "version-" prefix, major.minor.patch, then optionally pre-release
+// identifiers that are each a number or a pre-release word carrying a number
+// ("rc1", "beta.2"), numeric build metadata, and a final -lsN marker. One
+// separator between parts, nothing else. A bare "rc" or "beta" floats:
+// publishers move such tags along rc1, rc2.
+var preciseTagRE = regexp.MustCompile(`(?i)^(v|version-)?(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)\.(0|[1-9][0-9]*)` +
+	`(-` + preIdent + `(\.` + preIdent + `)*)?` +
+	`(\+[0-9]+(\.[0-9]+)*)?` +
+	`(-ls[0-9]+)?$`)
+
+const preIdent = `([0-9]+|(rc|alpha|beta|pre)([0-9]+|\.[0-9]+))`
 
 // labelVersion is a loosely parsed version label: one or more dot-separated
 // numeric components and whatever follows them.
