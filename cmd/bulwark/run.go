@@ -9,6 +9,7 @@ import (
 	"log/slog"
 	"os"
 	"os/signal"
+	"strings"
 	"sync"
 	"syscall"
 	"time"
@@ -127,6 +128,9 @@ Flags:`)
 		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
+		// logging.level / logging.format take effect now that the config is
+		// parsed; -v still forces debug.
+		logger = newLogger(stderr, loaded, *verbose)
 		if !flagPassed(fs, "listen") && loaded.API.Listen != "" {
 			*listen = loaded.API.Listen
 		}
@@ -136,15 +140,12 @@ Flags:`)
 		if !flagPassed(fs, "diun-token") && loaded.API.DIUN.Token != "" {
 			*diunToken = loaded.API.DIUN.Token
 		}
-		if !flagPassed(fs, "scan-interval") && loaded.Schedule.ScanInterval != "" {
-			if d, err := time.ParseDuration(loaded.Schedule.ScanInterval); err == nil {
-				*scanInterval = d
-			} else {
-				logger.Warn("run: ignoring invalid schedule.scan_interval", "value", loaded.Schedule.ScanInterval, "err", err)
+		// Config.Load already validated the schedule values.
+		*scanCron, *scanInterval = resolveSchedule(loaded, flagPassed(fs, "cron"), flagPassed(fs, "scan-interval"), *scanCron, *scanInterval)
+		if !flagPassed(fs, "dedup-ttl") && loaded.API.DIUN.DedupTTL != "" {
+			if d, err := time.ParseDuration(loaded.API.DIUN.DedupTTL); err == nil {
+				*dedupTTL = d
 			}
-		}
-		if !flagPassed(fs, "cron") && loaded.Schedule.Check != "" {
-			*scanCron = loaded.Schedule.Check
 		}
 	}
 
@@ -287,6 +288,9 @@ Flags:`)
 				HealthTimeout: *healthTimeout,
 				MountTable:    mountTable,
 			}
+			if hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"), false); err == nil {
+				hs.applyTo(upd)
+			}
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {
@@ -352,16 +356,23 @@ Flags:`)
 			effective = loaded.WithUISettings(configStore.Settings().ToUISettings())
 			effectiveClassifier = effective.ClassifierConfig()
 		}
-		// Health override: push the merged Health.Timeout onto the
+		// Health settings: push the merged health.* values onto the
 		// long-lived Updater. Scans run sequentially in a single
 		// goroutine, so this write is race-free in practice; the
-		// updater reads HealthTimeout fresh in its waitForHealthy
-		// helper.
-		if upd != nil && effective != nil && effective.Health.Timeout != "" {
-			if d, err := time.ParseDuration(effective.Health.Timeout); err == nil {
-				upd.HealthTimeout = d
+		// updater reads these fresh in its waitForHealthy helper.
+		// Precedence for the timeout: dashboard (UI) override > explicit
+		// --health-timeout > config file > built-in default.
+		if upd != nil && effective != nil {
+			uiTimeout := false
+			if configStore != nil {
+				if h := configStore.Settings().ToUISettings().Health; h != nil && h.Timeout != nil {
+					uiTimeout = true
+				}
+			}
+			if hs, err := resolveHealth(effective, *healthTimeout, flagPassed(fs, "health-timeout"), uiTimeout); err != nil {
+				logger.Warn("run: ignoring invalid health settings", "err", err)
 			} else {
-				logger.Warn("run: ignoring invalid health.timeout override", "value", effective.Health.Timeout, "err", err)
+				hs.applyTo(upd)
 			}
 		}
 		scn := &scanner.Scanner{
@@ -666,6 +677,13 @@ Flags:`)
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
+		if loaded != nil && !loaded.API.Enabled {
+			// api.enabled=false: scan loop only, no HTTP API / dashboard.
+			logger.Warn("run: api.enabled=false; HTTP API and dashboard are not served")
+			<-ctx.Done()
+			serverErrCh <- nil
+			return
+		}
 		serverErrCh <- srv.Run(ctx, 30*time.Second)
 	}()
 
@@ -701,4 +719,99 @@ func summarize(results []scanner.Result) (pending, breaking, review, safe int) {
 		}
 	}
 	return
+}
+
+// newLogger builds the daemon logger from logging.level / logging.format.
+// An explicit -v forces debug regardless of the configured level. A nil cfg
+// (no --config) yields the classic text/info logger.
+func newLogger(w io.Writer, cfg *config.Config, verbose bool) *slog.Logger {
+	level := slog.LevelInfo
+	format := config.LogFormatText
+	if cfg != nil {
+		switch strings.ToLower(strings.TrimSpace(cfg.Logging.Level)) {
+		case "debug":
+			level = slog.LevelDebug
+		case "warn", "warning":
+			level = slog.LevelWarn
+		case "error":
+			level = slog.LevelError
+		}
+		if f := strings.ToLower(strings.TrimSpace(cfg.Logging.Format)); f != "" {
+			format = f
+		}
+	}
+	if verbose {
+		level = slog.LevelDebug
+	}
+	opts := &slog.HandlerOptions{Level: level}
+	if format == config.LogFormatJSON {
+		return slog.New(slog.NewJSONHandler(w, opts))
+	}
+	return slog.New(slog.NewTextHandler(w, opts))
+}
+
+// resolveSchedule applies the schedule precedence: an explicitly passed flag
+// beats the config file, and the config file beats the built-in default.
+// --cron wins over everything; an explicit --scan-interval also suppresses a
+// config schedule.check (the operator asked for an interval on the CLI).
+// Config.Validate guarantees schedule.check and schedule.scan_interval are not
+// both set, and the config schema has no built-in cron default, so a config
+// default can no longer shadow an explicit scan_interval.
+func resolveSchedule(cfg *config.Config, cronFlagSet, intervalFlagSet bool, cron string, interval time.Duration) (string, time.Duration) {
+	if cfg == nil {
+		return cron, interval
+	}
+	if !intervalFlagSet && cfg.Schedule.ScanInterval != "" {
+		if d, err := time.ParseDuration(cfg.Schedule.ScanInterval); err == nil {
+			interval = d
+		}
+	}
+	if !cronFlagSet && !intervalFlagSet && cfg.Schedule.Check != "" {
+		cron = cfg.Schedule.Check
+	}
+	return cron, interval
+}
+
+// healthResolved is the effective health configuration for one scan cycle.
+type healthResolved struct {
+	config.HealthSettings
+}
+
+// applyTo copies the resolved values onto the updater. Zero values keep the
+// updater's built-in defaults.
+func (h healthResolved) applyTo(u *updater.Updater) {
+	if h.Timeout > 0 {
+		u.HealthTimeout = h.Timeout
+	}
+	if h.Interval > 0 {
+		u.HealthInterval = h.Interval
+	}
+	if h.GracePeriod > 0 {
+		u.StartupGrace = h.GracePeriod
+	}
+	if h.Threshold > 0 {
+		u.HealthThreshold = h.Threshold
+	}
+}
+
+// resolveHealth merges health settings. For the timeout the order is:
+// dashboard override (uiTimeoutSet) > explicit --health-timeout (flagSet) >
+// config file (or its default) > the flag's default. The config default equals
+// the flag default, so a config without health.timeout never overrides a flag.
+func resolveHealth(effective *config.Config, flagTimeout time.Duration, flagSet, uiTimeoutSet bool) (healthResolved, error) {
+	out := healthResolved{HealthSettings: config.HealthSettings{Timeout: flagTimeout}}
+	if effective == nil {
+		return out, nil
+	}
+	hs, err := effective.HealthSettings()
+	if err != nil {
+		return out, err
+	}
+	timeout := flagTimeout
+	if hs.Timeout > 0 && (uiTimeoutSet || !flagSet) {
+		timeout = hs.Timeout
+	}
+	hs.Timeout = timeout
+	out.HealthSettings = hs
+	return out, nil
 }

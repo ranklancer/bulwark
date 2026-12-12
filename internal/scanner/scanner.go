@@ -136,6 +136,14 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		r.SkipReason = "bulwark.enable=false on container"
 		return r
 	}
+	// Fail closed: a bulwark.* label we cannot honour (typo, not implemented
+	// yet, or bad value) leaves the container untouched rather than being
+	// silently ignored.
+	if len(overrides.Problems) > 0 {
+		r.Skipped = true
+		r.SkipReason = "unsupported bulwark label, container left untouched: " + strings.Join(overrides.Problems, "; ")
+		return r
+	}
 	if reason := s.matchExclusion(c); reason != "" {
 		r.Skipped = true
 		r.SkipReason = reason

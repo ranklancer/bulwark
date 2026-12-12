@@ -429,3 +429,30 @@ func contains(s, sub string) bool {
 	}
 	return false
 }
+
+// A bulwark.* label we cannot honour (unknown, not implemented, or a bad
+// value) must leave the container untouched instead of being ignored.
+func TestScan_UnsupportedLabel_FailsClosed(t *testing.T) {
+	for _, labels := range []map[string]string{
+		{"bulwark.schedule": "0 3 * * 0"},
+		{"bulwark.policy.major": "safe"},
+		{"bulwark.enabled": "false"}, // typo of bulwark.enable
+		{"bulwark.risk": "scary"},
+	} {
+		fd := &fakeDocker{
+			containers: []docker.Container{{
+				ID: "c1", Name: "app", Image: "ghcr.io/owner/app:1.2.3", ImageID: "sha256:local",
+				Labels: labels,
+			}},
+			images: map[string]*docker.ImageInspect{
+				"sha256:local": {RepoDigests: []string{"ghcr.io/owner/app@sha256:old"}},
+			},
+		}
+		fr := &fakeRegistry{digests: map[string]string{"ghcr.io/owner/app:1.2.3": "sha256:new"}}
+		results, _ := newScanner(t, fd, fr, nil).Scan(context.Background(), false)
+		r := results[0]
+		if !r.Skipped || r.Assessment != nil || !contains(r.SkipReason, "bulwark.") {
+			t.Errorf("labels %v: want skipped fail-closed with reason naming the label, got skipped=%v reason=%q", labels, r.Skipped, r.SkipReason)
+		}
+	}
+}

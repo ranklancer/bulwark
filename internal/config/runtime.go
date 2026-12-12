@@ -1,0 +1,120 @@
+package config
+
+import (
+	"fmt"
+	"strings"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/scheduler"
+)
+
+// validateSchedule rejects schedule settings that would otherwise be dropped
+// with a log line at runtime: unparseable cron / interval / maintenance
+// windows, and setting both schedule.check and schedule.scan_interval (one of
+// them would silently lose).
+func (c *Config) validateSchedule() error {
+	s := c.Schedule
+	if s.Check != "" && s.ScanInterval != "" {
+		return fmt.Errorf("schedule.check and schedule.scan_interval are both set; set only one (check is a cron expression, scan_interval a duration)")
+	}
+	if s.Check != "" {
+		if _, err := scheduler.ParseCron(s.Check); err != nil {
+			return fmt.Errorf("schedule.check %q: %w", s.Check, err)
+		}
+	}
+	if s.ScanInterval != "" {
+		d, err := time.ParseDuration(s.ScanInterval)
+		if err != nil {
+			return fmt.Errorf("schedule.scan_interval %q: %w", s.ScanInterval, err)
+		}
+		if d < 0 {
+			return fmt.Errorf("schedule.scan_interval %q must not be negative", s.ScanInterval)
+		}
+	}
+	for i, mw := range s.MaintenanceWindows {
+		if _, err := scheduler.ParseWindow(mw.Start, mw.End, mw.Days); err != nil {
+			return fmt.Errorf("schedule.maintenance_windows[%d]: %w", i, err)
+		}
+	}
+	if c.Notifications.Digest.Enabled && c.Notifications.Digest.Schedule != "" {
+		if _, err := scheduler.ParseCron(c.Notifications.Digest.Schedule); err != nil {
+			return fmt.Errorf("notifications.digest.schedule %q: %w", c.Notifications.Digest.Schedule, err)
+		}
+	}
+	if c.API.DIUN.DedupTTL != "" {
+		if _, err := time.ParseDuration(c.API.DIUN.DedupTTL); err != nil {
+			return fmt.Errorf("api.diun.dedup_ttl %q: %w", c.API.DIUN.DedupTTL, err)
+		}
+	}
+	return nil
+}
+
+// HealthSettings is the parsed form of the health block. A zero field means
+// "unset: use the updater's built-in default".
+type HealthSettings struct {
+	Timeout     time.Duration
+	Interval    time.Duration
+	Threshold   int
+	GracePeriod time.Duration
+}
+
+func parsePositiveDuration(key, v string) (time.Duration, error) {
+	v = strings.TrimSpace(v)
+	if v == "" {
+		return 0, nil
+	}
+	d, err := time.ParseDuration(v)
+	if err != nil {
+		return 0, fmt.Errorf("%s %q: %w", key, v, err)
+	}
+	if d <= 0 {
+		return 0, fmt.Errorf("%s %q must be positive", key, v)
+	}
+	return d, nil
+}
+
+// HealthSettings parses the health block. Load validates it, so callers on a
+// loaded config can rely on a nil error.
+func (c *Config) HealthSettings() (HealthSettings, error) {
+	var hs HealthSettings
+	var err error
+	if hs.Timeout, err = parsePositiveDuration("health.timeout", c.Health.Timeout); err != nil {
+		return hs, err
+	}
+	if hs.Interval, err = parsePositiveDuration("health.interval", c.Health.Interval); err != nil {
+		return hs, err
+	}
+	if hs.GracePeriod, err = parsePositiveDuration("health.grace_period", c.Health.GracePeriod); err != nil {
+		return hs, err
+	}
+	if c.Health.Threshold < 0 {
+		return hs, fmt.Errorf("health.threshold %d must not be negative", c.Health.Threshold)
+	}
+	hs.Threshold = c.Health.Threshold
+	return hs, nil
+}
+
+func (c *Config) validateHealth() error {
+	_, err := c.HealthSettings()
+	return err
+}
+
+// Logging levels and formats accepted by logging.level / logging.format.
+const (
+	LogFormatJSON = "json"
+	LogFormatText = "text"
+)
+
+func (c *Config) validateLogging() error {
+	switch strings.ToLower(strings.TrimSpace(c.Logging.Level)) {
+	case "", "debug", "info", "warn", "warning", "error":
+	default:
+		return fmt.Errorf("logging.level %q is not debug/info/warn/error", c.Logging.Level)
+	}
+	switch strings.ToLower(strings.TrimSpace(c.Logging.Format)) {
+	case "", LogFormatJSON, LogFormatText:
+	default:
+		return fmt.Errorf("logging.format %q is not json/text", c.Logging.Format)
+	}
+	return nil
+}

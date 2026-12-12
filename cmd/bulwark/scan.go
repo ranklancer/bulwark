@@ -101,6 +101,7 @@ Flags:`)
 		}
 		loaded = c
 		cfg = loaded.ClassifierConfig()
+		logger = newLogger(stderr, loaded, *verbose)
 		if !flagPassed(fs, "docker-host") && loaded.Docker.Host != "" {
 			*dockerHost = loaded.Docker.Host
 		}
@@ -202,6 +203,9 @@ Flags:`)
 				Hooks:         hooks.ExecRunner{HooksRoot: hooksRoot(loaded)},
 				Logger:        logger,
 				HealthTimeout: *healthTimeout,
+			}
+			if hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"), false); err == nil {
+				hs.applyTo(upd)
 			}
 			// verify-before-pull (the verify-before-pull design): --apply must respect the same trust
 			// gate the daemon uses; without this, scan --apply would silently

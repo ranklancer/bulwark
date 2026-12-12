@@ -1,0 +1,222 @@
+package main
+
+import (
+	"bytes"
+	"context"
+	"net"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/config"
+	"github.com/ranklancer/bulwark/internal/updater"
+)
+
+func loadCfg(t *testing.T, body string) *config.Config {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	c, err := config.Load(p)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return c
+}
+
+// --- health.timeout vs --health-timeout ------------------------------------
+
+func TestResolveHealth_Precedence(t *testing.T) {
+	const flagDefault = 60 * time.Second
+	explicit := loadCfg(t, "health:\n  timeout: 300s\n")
+	unset := loadCfg(t, "docker:\n  host: unix:///x.sock\n")
+
+	cases := []struct {
+		name    string
+		cfg     *config.Config
+		flag    time.Duration
+		flagSet bool
+		ui      bool
+		want    time.Duration
+	}{
+		{"no config: flag value", nil, 45 * time.Second, true, false, 45 * time.Second},
+		{"explicit flag beats config default", unset, 45 * time.Second, true, false, 45 * time.Second},
+		{"explicit flag beats explicit config", explicit, 45 * time.Second, true, false, 45 * time.Second},
+		{"explicit config beats built-in default", explicit, flagDefault, false, false, 300 * time.Second},
+		{"unset config keeps built-in default", unset, flagDefault, false, false, flagDefault},
+		{"dashboard override beats explicit flag", explicit, 45 * time.Second, true, true, 300 * time.Second},
+	}
+	for _, c := range cases {
+		got, err := resolveHealth(c.cfg, c.flag, c.flagSet, c.ui)
+		if err != nil {
+			t.Fatalf("%s: %v", c.name, err)
+		}
+		if got.Timeout != c.want {
+			t.Errorf("%s: timeout = %v, want %v", c.name, got.Timeout, c.want)
+		}
+	}
+}
+
+// health.interval / threshold / grace_period reach the updater.
+func TestResolveHealth_AppliesIntervalThresholdGrace(t *testing.T) {
+	cfg := loadCfg(t, "health:\n  timeout: 90s\n  interval: 7s\n  threshold: 4\n  grace_period: 12s\n")
+	hs, err := resolveHealth(cfg, time.Minute, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	u := &updater.Updater{}
+	hs.applyTo(u)
+	if u.HealthTimeout != 90*time.Second || u.HealthInterval != 7*time.Second || u.HealthThreshold != 4 || u.StartupGrace != 12*time.Second {
+		t.Fatalf("updater not configured from health block: %+v", u)
+	}
+}
+
+// Defaults must not shadow the built-in updater behaviour.
+func TestResolveHealth_DefaultsMatchBuiltins(t *testing.T) {
+	hs, err := resolveHealth(config.Defaults(), time.Minute, false, false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if hs.Timeout != time.Minute || hs.Interval != 2*time.Second || hs.GracePeriod != 5*time.Second || hs.Threshold != 1 {
+		t.Fatalf("defaults changed behaviour: %+v", hs)
+	}
+}
+
+// --- schedule.check vs scan_interval ---------------------------------------
+
+func TestResolveSchedule_Precedence(t *testing.T) {
+	const def = 6 * time.Hour
+	interval := loadCfg(t, "schedule:\n  scan_interval: 30m\n")
+	cronCfg := loadCfg(t, "schedule:\n  check: '0 3 * * *'\n")
+	none := loadCfg(t, "docker:\n  host: unix:///x.sock\n")
+
+	cases := []struct {
+		name         string
+		cfg          *config.Config
+		cronSet, ivS bool
+		cron         string
+		iv           time.Duration
+		wantCron     string
+		wantIv       time.Duration
+	}{
+		{"scan_interval is not shadowed by a config cron default", interval, false, false, "", def, "", 30 * time.Minute},
+		{"explicit config cron used", cronCfg, false, false, "", def, "0 3 * * *", def},
+		{"no schedule keys: built-in default", none, false, false, "", def, "", def},
+		{"explicit --scan-interval beats config scan_interval", interval, false, true, "", 10 * time.Minute, "", 10 * time.Minute},
+		{"explicit --scan-interval beats config cron", cronCfg, false, true, "", 10 * time.Minute, "", 10 * time.Minute},
+		{"explicit --cron beats config cron", cronCfg, true, false, "*/5 * * * *", def, "*/5 * * * *", def},
+		{"explicit --cron beats config scan_interval", interval, true, false, "*/5 * * * *", def, "*/5 * * * *", 30 * time.Minute},
+		{"no config", nil, false, false, "", def, "", def},
+	}
+	for _, c := range cases {
+		gc, gi := resolveSchedule(c.cfg, c.cronSet, c.ivS, c.cron, c.iv)
+		if gc != c.wantCron || gi != c.wantIv {
+			t.Errorf("%s: got (%q,%v), want (%q,%v)", c.name, gc, gi, c.wantCron, c.wantIv)
+		}
+	}
+}
+
+// --- logging.level / logging.format ----------------------------------------
+
+func TestNewLogger_LevelAndFormat(t *testing.T) {
+	var buf bytes.Buffer
+	l := newLogger(&buf, loadCfg(t, "logging:\n  level: warn\n  format: json\n"), false)
+	l.Info("hidden")
+	l.Warn("shown")
+	out := buf.String()
+	if strings.Contains(out, "hidden") || !strings.Contains(out, `"msg":"shown"`) {
+		t.Fatalf("level=warn format=json not honoured: %q", out)
+	}
+
+	buf.Reset()
+	l = newLogger(&buf, loadCfg(t, "logging:\n  level: debug\n  format: text\n"), false)
+	l.Debug("dbg")
+	if !strings.Contains(buf.String(), "msg=dbg") {
+		t.Fatalf("debug/text not honoured: %q", buf.String())
+	}
+
+	// -v forces debug even when the config says error.
+	buf.Reset()
+	l = newLogger(&buf, loadCfg(t, "logging:\n  level: error\n"), true)
+	l.Debug("forced")
+	if !strings.Contains(buf.String(), "forced") {
+		t.Fatalf("-v must force debug: %q", buf.String())
+	}
+
+	// No config: classic text/info logger.
+	buf.Reset()
+	l = newLogger(&buf, nil, false)
+	l.Debug("no")
+	l.Info("yes")
+	if strings.Contains(buf.String(), "no") || !strings.Contains(buf.String(), "msg=yes") {
+		t.Fatalf("nil config logger = %q", buf.String())
+	}
+}
+
+// --- startup strictness through the real command ---------------------------
+
+func writeCfg(t *testing.T, body string) string {
+	t.Helper()
+	p := filepath.Join(t.TempDir(), "c.yaml")
+	if err := os.WriteFile(p, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return p
+}
+
+func TestRun_StartupFailsOnUnknownOrUnimplementedKeys(t *testing.T) {
+	cases := map[string]string{
+		"unknown key":             "docker:\n  hots: x\n",
+		"not implemented key":     "notifications:\n  shoutrrr:\n    enabled: true\n    urls: [\"x://y\"]\n",
+		"overrides.containers":    "overrides:\n  containers:\n    web:\n      risk_override: breaking\n",
+		"invalid logging level":   "logging:\n  level: loud\n",
+		"cron and interval both":  "schedule:\n  check: '0 3 * * *'\n  scan_interval: 1h\n",
+		"invalid health duration": "health:\n  timeout: soon\n",
+	}
+	for name, body := range cases {
+		var out, errb bytes.Buffer
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		err := cmdRunWith([]string{"--config", writeCfg(t, body), "--no-docker", "--listen", "127.0.0.1:0"}, &out, &errb, runDeps{Ctx: ctx})
+		cancel()
+		if err == nil {
+			t.Errorf("%s: run must fail at startup", name)
+		}
+	}
+}
+
+// api.enabled=false: the daemon runs without serving the HTTP API; serve
+// refuses outright.
+func TestRun_APIDisabledServesNothing(t *testing.T) {
+	addr := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	var out, errb bytes.Buffer
+	go func() {
+		done <- cmdRunWith([]string{"--config", writeCfg(t, "api:\n  enabled: false\n"), "--no-docker", "--listen", addr}, &out, &errb, runDeps{Ctx: ctx})
+	}()
+	time.Sleep(300 * time.Millisecond)
+	if conn, err := net.DialTimeout("tcp", addr, 200*time.Millisecond); err == nil {
+		_ = conn.Close()
+		t.Error("api.enabled=false but the listen address accepted a connection")
+	}
+	cancel()
+	select {
+	case err := <-done:
+		if err != nil {
+			t.Errorf("run returned %v", err)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("run did not shut down")
+	}
+}
+
+func TestServe_APIDisabledRefuses(t *testing.T) {
+	var out, errb bytes.Buffer
+	err := cmdServeWith([]string{"--config", writeCfg(t, "api:\n  enabled: false\n"), "--listen", "127.0.0.1:0"}, &out, &errb, serveDeps{})
+	if err == nil || !strings.Contains(err.Error(), "api.enabled") {
+		t.Fatalf("serve must refuse api.enabled=false: %v", err)
+	}
+}
