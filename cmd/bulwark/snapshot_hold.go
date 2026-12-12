@@ -3,6 +3,7 @@ package main
 import (
 	"context"
 	"fmt"
+	"strings"
 
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/snapshot/detect"
@@ -10,11 +11,26 @@ import (
 )
 
 // snapshotAdvice is appended to every hold reason so the operator knows how
-// to unblock the container.
-const snapshotAdvice = "set bulwark.snapshot.dataset to an explicit target, fix the snapshot backend, or disable the snapshot request (bulwark.snapshot.auto=false)"
+// to unblock the container. It is built from the plan reason so it points at
+// the setting that actually requested the snapshot (a label, or a dashboard
+// override); labels cannot change what a dashboard override decided.
+func snapshotAdvice(reason string) string {
+	switch {
+	case reason == "label-dataset":
+		return "remove or fix the bulwark.snapshot.dataset label"
+	case reason == "label-auto":
+		return "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false"
+	case strings.HasPrefix(reason, "override-"):
+		return "change the container's snapshot setting in the dashboard"
+	}
+	return "set bulwark.snapshot.dataset to an explicit target or disable the snapshot request (bulwark.snapshot.auto=false)"
+}
 
 // inferSnapshotTargetFromBinds is a test seam over detect.InferTargetFromBinds
 // (a MountTable cannot be populated outside package detect).
+//
+// This is a package-level test seam: tests that swap it must not use
+// t.Parallel.
 var inferSnapshotTargetFromBinds = detect.InferTargetFromBinds
 
 // resolveSnapshotTarget turns the effective snapshot plan for one container
@@ -39,33 +55,34 @@ func resolveSnapshotTarget(ctx context.Context, plan configstore.EffectiveSnapsh
 	if requestedBy == "" {
 		requestedBy = "snapshot configuration"
 	}
+	advice := snapshotAdvice(plan.Reason)
 	if u == nil || u.Snapshots == nil {
-		return "", fmt.Sprintf("snapshot requested by %s but no snapshot backend is active; %s", requestedBy, snapshotAdvice)
+		return "", fmt.Sprintf("snapshot requested by %s but no snapshot backend is active; %s (a backend configured after startup takes effect on restart)", requestedBy, advice)
 	}
 	if plan.Dataset != "" {
 		return plan.Dataset, ""
 	}
 	// Auto-infer.
 	if u.MountTable == nil {
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but the host mount table is unavailable; %s", requestedBy, snapshotAdvice)
+		return "", fmt.Sprintf("snapshot auto-infer requested by %s but the host mount table is unavailable; %s", requestedBy, advice)
 	}
 	if u.Docker == nil {
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but no docker client is available to inspect the container; %s", requestedBy, snapshotAdvice)
+		return "", fmt.Sprintf("snapshot auto-infer requested by %s but no docker client is available to inspect the container; %s", requestedBy, advice)
 	}
 	insp, err := u.Docker.InspectContainer(ctx, containerID)
 	if err != nil || insp == nil {
 		if err == nil {
 			err = fmt.Errorf("container not found")
 		}
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but inspecting the container failed: %v; %s", requestedBy, err, snapshotAdvice)
+		return "", fmt.Sprintf("snapshot auto-infer requested by %s but inspecting the container failed: %v; %s", requestedBy, err, advice)
 	}
 	binds, err := detect.ParseHostConfigBinds(insp.HostConfig)
 	if err != nil {
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but the container's bind mounts could not be parsed: %v; %s", requestedBy, err, snapshotAdvice)
+		return "", fmt.Sprintf("snapshot auto-infer requested by %s but the container's bind mounts could not be parsed: %v; %s", requestedBy, err, advice)
 	}
 	t, ok := inferSnapshotTargetFromBinds(binds, u.MountTable)
 	if !ok {
-		return "", fmt.Sprintf("snapshot auto-infer requested by %s but no bind mount lives on a snapshot-capable filesystem (zfs/btrfs); %s", requestedBy, snapshotAdvice)
+		return "", fmt.Sprintf("snapshot auto-infer requested by %s but no bind mount lives on a snapshot-capable filesystem (zfs/btrfs); %s", requestedBy, advice)
 	}
 	return t, ""
 }

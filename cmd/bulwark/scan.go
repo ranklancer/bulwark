@@ -193,17 +193,19 @@ Flags:`)
 
 	var upd *updater.Updater
 	if *apply {
+		// scan.go's one-shot CLI doesn't have a daemon-owned configstore;
+		// pass nil so only yaml is consulted. Enforced before the client
+		// branch so every --apply path (injected updater included) fails
+		// closed on a broken or missing snapshot backend.
+		snapBackend, snapErr := enforceSnapshotApply(true, loaded, nil, logger)
+		if snapErr != nil {
+			return fmt.Errorf("scan: %w", snapErr)
+		}
 		// dockerClient is api.DockerInspector / scanner.DockerLister — for
 		// apply we also need the write methods, which only the concrete
 		// *docker.Client provides. Production paths construct a real client
 		// when --apply is set; tests inject one via deps.
 		if dc, ok := dockerClient.(*docker.Client); ok {
-			// scan.go's one-shot CLI doesn't have a daemon-owned
-			// configstore; pass nil so only yaml is consulted.
-			snapBackend, snapErr := enforceSnapshotApply(true, loaded, nil, logger)
-			if snapErr != nil {
-				return fmt.Errorf("scan: %w", snapErr)
-			}
 			upd = &updater.Updater{
 				Docker:        dc,
 				Snapshots:     snapBackend,
@@ -295,7 +297,14 @@ func filterByDedup(st *store.Store, events []notifier.Event, now time.Time, ttl 
 // snapshotCLIRunner is the command runner handed to the CLI-based
 // snapshot backends (zfs, btrfs, restic). nil selects the real ExecRunner;
 // tests inject a snapshot.FakeRunner to control tool availability.
+//
+// This is a package-level test seam: tests that swap it must not use
+// t.Parallel.
 var snapshotCLIRunner snapshot.Runner
+
+// snapshotProbeTimeout bounds each startup availability probe so a hung
+// tool or an unreachable Proxmox API cannot stall startup.
+const snapshotProbeTimeout = 15 * time.Second
 
 // implementedSnapshotBackends lists the names buildSnapshotBackendStrict
 // can construct. Keep in step with its switch and the guard's error text.
@@ -362,11 +371,71 @@ func buildSnapshotBackendStrict(loaded *config.Config, cs *configstore.Store, lo
 	default:
 		return nil, fmt.Errorf("snapshots.backend %q is not implemented (implemented: %s)", name, implementedSnapshotBackends)
 	}
-	if !b.Available(context.Background()) {
+	ctx, cancel := context.WithTimeout(context.Background(), snapshotProbeTimeout)
+	defer cancel()
+	if !b.Available(ctx) {
 		return nil, fmt.Errorf("snapshots.backend=%s is unavailable on this host: %s", name, snapshotUnavailableReason(name))
+	}
+	if err := probeSnapshotTool(ctx, name, loaded.Snapshots.Restic.PasswordFile); err != nil {
+		return nil, err
 	}
 	logger.Info("snapshots: backend ready", "backend", b.Name())
 	return b, nil
+}
+
+// probeSnapshotTool proves the CLI tool behind a backend can actually run
+// here, not merely that it is on PATH (the official image always ships the
+// tools, so PATH presence says nothing about /dev/zfs access, delegation or
+// a readable restic password file). Non-CLI backends need no probe.
+func probeSnapshotTool(ctx context.Context, name, resticPasswordFile string) error {
+	var cmd []string
+	switch name {
+	case "zfs":
+		cmd = []string{"zfs", "version"}
+	case "btrfs":
+		cmd = []string{"btrfs", "--version"}
+	case "restic":
+		cmd = []string{"restic", "version"}
+	default:
+		return nil
+	}
+	if name == "restic" {
+		f, err := os.Open(resticPasswordFile)
+		if err != nil {
+			return fmt.Errorf("snapshots.backend=restic: snapshots.restic.password_file is not readable: %v", errors.Unwrap(err))
+		}
+		_ = f.Close()
+	}
+	var runner snapshot.Runner = snapshot.ExecRunner{}
+	if snapshotCLIRunner != nil {
+		runner = snapshotCLIRunner
+	}
+	out, err := runner.Run(ctx, cmd[0], cmd[1:]...)
+	if err == nil {
+		return nil
+	}
+	msg := fmt.Sprintf("snapshots.backend=%s: `%s` failed on this host", name, strings.Join(cmd, " "))
+	if name != "restic" {
+		if line := firstLine(string(out)); line != "" {
+			msg += ": " + line
+		} else if line := firstLine(err.Error()); line != "" {
+			msg += ": " + line
+		}
+	}
+	if name == "zfs" {
+		msg += " (the container needs --device /dev/zfs and `zfs allow` delegation for its uid, or run on the host)"
+	}
+	return errors.New(msg)
+}
+
+// firstLine returns the first non-empty line of s, trimmed.
+func firstLine(s string) string {
+	for _, l := range strings.Split(s, "\n") {
+		if l = strings.TrimSpace(l); l != "" {
+			return l
+		}
+	}
+	return ""
 }
 
 // snapshotUnavailableReason names the missing tool or reachability gap.

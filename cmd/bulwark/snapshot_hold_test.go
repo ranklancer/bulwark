@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/ranklancer/bulwark/internal/api"
+	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/snapshot"
@@ -67,11 +68,12 @@ func TestApplyEligibleUpdates_SnapshotHold(t *testing.T) {
 		snaps  snapshot.Backend
 		mt     *detect.MountTable
 		reason string
+		advice string
 	}{
-		{"auto no matching bind", map[string]string{"bulwark.snapshot.auto": "true"}, backend, &detect.MountTable{}, "no bind mount lives on a snapshot-capable filesystem"},
-		{"auto nil mount table", map[string]string{"bulwark.snapshot.auto": "true"}, backend, nil, "mount table is unavailable"},
-		{"dataset but no backend", map[string]string{"bulwark.snapshot.dataset": "tank/sonarr"}, nil, nil, "no snapshot backend is active"},
-		{"auto but no backend", map[string]string{"bulwark.snapshot.auto": "true"}, nil, &detect.MountTable{}, "no snapshot backend is active"},
+		{"auto no matching bind", map[string]string{"bulwark.snapshot.auto": "true"}, backend, &detect.MountTable{}, "no bind mount lives on a snapshot-capable filesystem", "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false"},
+		{"auto nil mount table", map[string]string{"bulwark.snapshot.auto": "true"}, backend, nil, "mount table is unavailable", "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false"},
+		{"dataset but no backend", map[string]string{"bulwark.snapshot.dataset": "tank/sonarr"}, nil, nil, "no snapshot backend is active", "remove or fix the bulwark.snapshot.dataset label"},
+		{"auto but no backend", map[string]string{"bulwark.snapshot.auto": "true"}, nil, &detect.MountTable{}, "no snapshot backend is active", "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -83,8 +85,8 @@ func TestApplyEligibleUpdates_SnapshotHold(t *testing.T) {
 			upd := &updater.Updater{Docker: stub, Snapshots: tc.snaps, MountTable: tc.mt, Logger: slog.Default()}
 			out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
 			assertSnapshotHold(t, st, out, stub, tc.reason)
-			if !strings.Contains(strings.Join(auditDetails(t, st), "\n"), "bulwark.snapshot.dataset") {
-				t.Error("hold reason should tell the operator what to do")
+			if !strings.Contains(strings.Join(auditDetails(t, st), "\n"), tc.advice) {
+				t.Errorf("hold reason should carry advice %q, got %v", tc.advice, auditDetails(t, st))
 			}
 		})
 	}
@@ -142,5 +144,26 @@ func TestApplyEligibleUpdates_NoSnapshotLabelsAppliesNormally(t *testing.T) {
 	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
 	if oc := out["sonarr"]; !oc.Success || oc.Blocked {
 		t.Fatalf("no snapshot request must apply normally, got %+v", oc)
+	}
+}
+
+func TestSnapshotAdvice_FollowsPlanReason(t *testing.T) {
+	cases := map[string]string{
+		"label-dataset":    "remove or fix the bulwark.snapshot.dataset label",
+		"label-auto":       "set bulwark.snapshot.dataset explicitly or bulwark.snapshot.auto=false",
+		"override-dataset": "change the container's snapshot setting in the dashboard",
+		"override-auto":    "change the container's snapshot setting in the dashboard",
+	}
+	for reason, want := range cases {
+		if got := snapshotAdvice(reason); got != want {
+			t.Errorf("snapshotAdvice(%q) = %q, want %q", reason, got, want)
+		}
+	}
+}
+
+func TestResolveSnapshotTarget_NoBackendHoldNotesRestart(t *testing.T) {
+	_, hold := resolveSnapshotTarget(context.Background(), configstore.EffectiveSnapshotPlan{Dataset: "tank/x", Reason: "override-dataset"}, &updater.Updater{}, "id")
+	if !strings.Contains(hold, "change the container's snapshot setting in the dashboard") || !strings.Contains(hold, "takes effect on restart") {
+		t.Fatalf("unexpected hold: %q", hold)
 	}
 }
