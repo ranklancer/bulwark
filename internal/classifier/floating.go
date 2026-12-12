@@ -29,12 +29,33 @@ type VersionEvidence struct {
 // "3.19-alpine", "latest") floats. "latest" has its own policy row and never
 // reaches the floating-tag check, but it is still reported as floating here so
 // callers that gather evidence do not have to special-case it.
+//
+// A precise-looking tag whose suffix carries a moving word ("1.2.3-stable",
+// "8.0.0-edge") also floats: the word says the publisher moves it.
 func IsFloatingTag(tag string) bool {
 	if tag == "" {
 		return false // digest-pinned: nothing can float
 	}
-	_, ok := parseTag(tag)
-	return !ok
+	v, ok := parseTag(tag)
+	if !ok {
+		return true
+	}
+	for _, tok := range strings.FieldsFunc(strings.ToLower(v.Prerelease+"."+v.Build), func(r rune) bool {
+		return r == '-' || r == '.' || r == '_' || r == '+'
+	}) {
+		if movingWords[tok] {
+			return true
+		}
+	}
+	return false
+}
+
+// movingWords are tag words that publishers use for a reference they move
+// from release to release.
+var movingWords = map[string]bool{
+	"latest": true, "stable": true, "edge": true, "nightly": true, "lts": true,
+	"main": true, "master": true, "develop": true, "dev": true, "current": true,
+	"rolling": true,
 }
 
 // labelVersion is a loosely parsed version label: one or more dot-separated
@@ -121,13 +142,18 @@ const (
 // sentence for the rationale. It fails closed: every case it does not
 // positively recognise as a rebuild or a patch bump is floatingUnproven.
 //
+// The tag must pin a version number ("16", "3.19-alpine"); both labels must
+// start with it. A tag with no number ("stable") is never proven, because a
+// label inherited from a base image would look identical on both digests.
+//
 // A patch bump is: the same number of numeric components (at least two), all
 // equal except the last, the last strictly greater, and no suffix on either
-// side other than a LinuxServer.io -lsN marker. Two-component schemes count,
-// so PostgreSQL's 16.3 -> 16.4 (its patch releases) is a patch bump; a
-// project that uses two components as major.minor gets the same answer, which
-// is why the trade-off is recorded in the rationale note and why operators can
-// ratchet a container up with an override.
+// side other than a LinuxServer.io -lsN marker. A two-component bump counts
+// only under a tag that pins exactly the first component, so PostgreSQL's
+// 16.3 -> 16.4 under "16" is a patch bump; a project that uses two components
+// as major.minor under a major tag gets the same answer, which is why the
+// trade-off is recorded in the rationale note and why operators can ratchet
+// a container up with an override.
 func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 	if ev == nil || strings.TrimSpace(ev.Current) == "" || strings.TrimSpace(ev.Available) == "" {
 		return floatingUnproven, fmt.Sprintf("Floating tag %q moved to a new digest and the image version (%s) could not be read from both digests, so a patch-only change cannot be shown.", tag, OCIVersionLabel)
@@ -137,9 +163,18 @@ func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 	if !cOK || !aOK {
 		return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q; at least one is not a numeric version, so a patch-only change cannot be shown.", tag, ev.Current, ev.Available)
 	}
+	// A tag that pins no version number ("stable", "lts", "edge") gives the
+	// labels nothing to be checked against. Docker copies LABELs from the
+	// base image, so an app that sets no label of its own reports its base's
+	// version ("24.04") on both digests while the app itself jumps a major.
+	// Such tags are never proven.
+	pre := tagPrefix(tag)
+	if pre == nil {
+		return floatingUnproven, fmt.Sprintf("Floating tag %q pins no version number, so its image version labels (%q → %q) cannot be checked against it; a version label can be inherited from a base image.", tag, ev.Current, ev.Available)
+	}
 	// The tag's own numeric prefix must agree with both labels; a mismatch
 	// means the labels describe something other than what the tag pins.
-	if pre := tagPrefix(tag); pre != nil {
+	{
 		for _, v := range []labelVersion{cur, avl} {
 			if len(v.parts) < len(pre) {
 				return floatingUnproven, fmt.Sprintf("Floating tag %q does not match image versions %q and %q.", tag, ev.Current, ev.Available)
@@ -169,6 +204,12 @@ func judgeFloating(tag string, ev *VersionEvidence) (floatingOutcome, string) {
 		if cur.parts[i] != avl.parts[i] {
 			return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q, which is not a patch-only change.", tag, ev.Current, ev.Available)
 		}
+	}
+	// A two-component bump is a patch only when the tag pins the first
+	// component (postgres:16, 16.3 → 16.4). Under a tag that pins more, the
+	// tag-prefix check above already rejected a move.
+	if n == 2 && len(pre) != 1 {
+		return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q; a two-part version bump is a patch only under a tag that pins the first part.", tag, ev.Current, ev.Available)
 	}
 	if avl.parts[n-1] <= cur.parts[n-1] {
 		return floatingUnproven, fmt.Sprintf("Floating tag %q moved from version %q to %q, which is not a forward patch bump.", tag, ev.Current, ev.Available)

@@ -10,14 +10,15 @@ That is true for a patch-precise tag such as `1.2.3`: a new digest there is a re
 
 ## Decision
 
-A tag is **patch-precise** when it parses as a full `major.minor.patch` version, optionally with a pre-release or `-lsN` suffix. Every other tag **floats** (`16`, `16.3`, `stable`, `lts`, `3.19-alpine`, `sha-…`). `latest` keeps its own policy row and is unchanged.
+A tag is **patch-precise** when it parses as a full `major.minor.patch` version, optionally with a pre-release or `-lsN` suffix, and that suffix carries no moving word (`latest`, `stable`, `edge`, `nightly`, `lts`, `main`, `master`, `develop`, `dev`, `current`, `rolling`). Every other tag **floats** (`16`, `16.3`, `stable`, `lts`, `3.19-alpine`, `1.2.3-stable`, `sha-…`). `latest` keeps its own policy row and is unchanged.
 
 A digest change on a floating tag is judged on evidence of what each digest contains: the `org.opencontainers.image.version` label in the image config of the running digest and the candidate digest. The scanner reads both from the registry. Every manifest, index and config body is checked against the digest that named it, so a registry cannot answer with a different image's version.
 
 | Evidence | Kind | Risk |
 |---|---|---|
+| The tag pins no version number (`stable`, `lts`, `edge`, `develop`) | `digest` | the stricter of the Digest row and REVIEW, whatever the labels say |
 | Both labels name the same version | `digest` (or `lsio-rebuild` for a trusted rebuilder) | the Digest policy row (default SAFE) |
-| Same number of numeric components, at least two, all equal except the last, the last strictly greater, no suffix other than `-lsN` | `patch` | the stricter of the Patch and Digest rows (default SAFE) |
+| Same number of numeric components, at least two, all equal except the last, the last strictly greater, no suffix other than `-lsN`; with two components, only under a tag that pins exactly the first one | `patch` | the stricter of the Patch and Digest rows (default SAFE) |
 | Anything else: a label missing or unreadable, non-numeric, a minor or major move, a downgrade, a change in component count, a pre-release or variant suffix, a label that contradicts the tag's own numeric prefix (`16` with `15.x`) | `digest` | the stricter of the Digest row and REVIEW |
 
 The check fails closed: only the two shapes it can positively recognise are allowed through. Release-note keywords still ratchet the result upward afterwards, and stack and label overrides still apply on top. No policy row is ever lowered by this check.
@@ -26,7 +27,9 @@ The check fails closed: only the two shapes it can positively recognise are allo
 
 ## Trade-offs
 
-- **Two-component versions count as patch-shaped.** PostgreSQL numbers its patch releases `16.3`, `16.4`, so `16.3` to `16.4` must be a patch bump. A project that uses two components as `major.minor` gets the same answer. The tag-prefix check narrows this (a tag `16` only matches labels that start with `16.`), and an operator who wants stricter handling sets `risk_override: review` for that container or stack.
-- **Many images carry no version label.** Docker Official Images (`postgres`, `nextcloud` and others) set no `org.opencontainers.image.version` label; they record the version only in an environment variable such as `PG_VERSION`. Their floating tags are therefore always REVIEW. That is the intended fail-closed outcome and matches the maintainer's rule that an update that cannot be proven safe waits for review. Reading other sources (environment variables, release notes) is possible later, and would be a separate classifier change with its own note.
+- **Named tags are never proven.** Docker copies `LABEL`s from the base image. An application that sets no version label of its own reports its base's version (for example `24.04`) on both digests while the application itself moves a major. A tag with no number gives nothing to check the label against, so `stable`, `lts`, `edge` and `develop` are always REVIEW.
+- **Inherited labels on numbered tags.** The same inheritance can still fool a numbered tag when the base's version happens to start with the tag's number (an app tagged `24` built on a base labelled `24.04`). That is a residual risk; an operator who runs such an image sets `risk_override: review` for it.
+- **Two-component versions under a major tag count as patch-shaped.** PostgreSQL numbers its patch releases `16.3`, `16.4`, so `16.3` to `16.4` under the tag `16` must be a patch bump. A project that uses two components as `major.minor` under a major tag (Alpine's `3` moving `3.19` to `3.20`) gets the same answer. Under any other tag a two-component bump is unproven. An operator who wants stricter handling sets `risk_override: review` for that container or stack.
+- **Many images carry no version label.** Docker Official Images (`postgres`, `nextcloud` and others) set no `org.opencontainers.image.version` label; they record the version only in an environment variable such as `PG_VERSION`. Their floating tags are therefore always REVIEW, including the `postgres:16` case above until a second evidence source exists. That is the intended fail-closed outcome and matches the maintainer's rule that an update that cannot be proven safe waits for review. Reading other sources (environment variables, release notes) is possible later, and would be a separate classifier change with its own note.
 - **Cost.** Version reads happen only for a floating tag with a pending digest change: up to three small registry reads per digest (index, platform manifest, config), two digests per container. Precise tags and unchanged digests cost nothing extra.
 - **Platform choice.** For a multi-arch index the `linux/<bulwark's architecture>` entry is read, else the first real platform. The version label is normally the same on every platform of one index.
