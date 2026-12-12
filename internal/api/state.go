@@ -855,11 +855,11 @@ func (h *StateHandler) postSession(w http.ResponseWriter, r *http.Request) {
 // callers presenting an expired cookie alike succeed — logout buttons
 // must keep working when the session has timed out so the user can
 // re-authenticate cleanly.
-func (h *StateHandler) deleteSession(w http.ResponseWriter, _ *http.Request) {
+func (h *StateHandler) deleteSession(w http.ResponseWriter, r *http.Request) {
 	if h.Sessions == nil {
 		writeJSON(w, http.StatusNotFound, errEnvelope(ErrSessionsDisabled))
 		return
 	}
-	http.SetCookie(w, ClearCookie())
+	http.SetCookie(w, ClearCookie(isSecureRequest(r)))
 	w.WriteHeader(http.StatusNoContent)
 }

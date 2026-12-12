@@ -22,6 +22,10 @@ type ExecRunner struct{}
 // Run invokes name with args and returns combined stdout. On non-zero exit,
 // the error message includes both the underlying error and stderr.
 func (ExecRunner) Run(ctx context.Context, name string, args ...string) ([]byte, error) {
+	// #nosec G204 -- every production caller passes a constant program name
+	// (zfs, btrfs, mkdir, mv, ls, restic; see the backends in this package),
+	// and exec passes args as argv with no shell, so there is no command
+	// injection. name is a parameter only so FakeRunner can stand in.
 	cmd := exec.CommandContext(ctx, name, args...)
 	out, err := cmd.Output()
 	if err != nil {

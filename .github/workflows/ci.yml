@@ -102,9 +102,9 @@ jobs:
       - name: govulncheck (gate)
         run: bash scripts/govulncheck-gate.sh
 
-  # gosec security static analysis on every PR. Not a required check yet:
-  # it stays red until the open findings are fixed or justified (v1 unit
-  # U02). Fails closed: a tool that cannot build or run is a failure too.
+  # gosec security static analysis on every PR. Clean since v1 unit U02
+  # (every finding fixed or justified with a #nosec reason), so it can be a
+  # required check. Fails closed: a tool that cannot build or run fails too.
   sec:
     name: gosec
     runs-on: ubuntu-latest
