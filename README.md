@@ -356,7 +356,7 @@ environment) and reference them by name:
 
 ```yaml
 notifications:
-  home_assistant:
+  homeassistant:
     token: "${BULWARK_HASS_TOKEN}"
 api:
   auth:
