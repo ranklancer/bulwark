@@ -10,6 +10,8 @@ import (
 	"io"
 	"net/http"
 	"net/url"
+	"path"
+	"reflect"
 	"strconv"
 	"strings"
 )
@@ -117,6 +119,7 @@ func (c *Client) InspectContainer(ctx context.Context, id string) (*ContainerIns
 		Config          json.RawMessage `json:"Config"`
 		HostConfig      json.RawMessage `json:"HostConfig"`
 		NetworkSettings json.RawMessage `json:"NetworkSettings"`
+		Mounts          json.RawMessage `json:"Mounts"`
 		State           struct {
 			Running bool `json:"Running"`
 			Health  *struct {
@@ -138,6 +141,7 @@ func (c *Client) InspectContainer(ctx context.Context, id string) (*ContainerIns
 		Config:          raw.Config,
 		HostConfig:      raw.HostConfig,
 		NetworkSettings: raw.NetworkSettings,
+		Mounts:          raw.Mounts,
 		Running:         raw.State.Running,
 		Health:          parseHealthStatus(raw.State.Health),
 	}
@@ -235,27 +239,106 @@ type CreateContainerConfig struct {
 	NetworkingConfig json.RawMessage `json:"NetworkingConfig,omitempty"`
 }
 
-// NewCreateConfigFromInspect builds a create body from an existing
-// container's inspect output, substituting newImage for the original
-// Config.Image. NetworkingConfig is rebuilt from NetworkSettings.Networks
-// so the recreated container rejoins the same networks.
-func NewCreateConfigFromInspect(insp *ContainerInspect, newImage string) (CreateContainerConfig, error) {
+// NewCreateConfigFromInspect builds a create body that recreates the
+// container described by insp on newImage.
+//
+// Docker's inspect output merges the image's defaults (Env, Cmd,
+// Entrypoint, Labels, Volumes, ExposedPorts, Healthcheck, WorkingDir,
+// User, StopSignal, ...) into the container's Config. Passing that Config
+// back verbatim would make the old image's defaults explicit settings that
+// override newImage, so the new layers would run with the old runtime
+// config. oldImage must be the inspect of the image the container was
+// created from (insp.Image); every Config field that still equals that
+// image's default is dropped so newImage's default applies, and only
+// user-set values are kept. This is the same subtraction Watchtower does
+// (pkg/container GetCreateConfig). A field the user set to exactly the
+// image's default is indistinguishable from the default and follows the
+// new image.
+//
+// Volume mounts that exist only as resolved Mounts (anonymous volumes from
+// an image VOLUME or a bare `-v /path`) are carried into HostConfig.Mounts
+// by name, so the data in them follows the container, as Compose does when
+// it recreates a service. Unlike Compose, they are carried even when
+// newImage no longer declares the VOLUME: keeping data is the safe default.
+//
+// NetworkingConfig is rebuilt from NetworkSettings.Networks so the
+// recreated container rejoins the same networks.
+//
+// It fails closed: a missing old image config or an undecodable block is
+// an error, never a best-effort copy.
+func NewCreateConfigFromInspect(insp *ContainerInspect, oldImage *ImageInspect, newImage string) (CreateContainerConfig, error) {
 	if insp == nil {
 		return CreateContainerConfig{}, errors.New("docker: NewCreateConfigFromInspect requires an inspect result")
 	}
+	if oldImage == nil {
+		return CreateContainerConfig{}, errors.New("docker: NewCreateConfigFromInspect requires the old image's inspect result")
+	}
 
-	// Decode Config so we can swap the Image field.
 	var cfg map[string]json.RawMessage
 	if err := json.Unmarshal(insp.Config, &cfg); err != nil {
 		return CreateContainerConfig{}, fmt.Errorf("docker: decode Config: %w", err)
 	}
-	imgBytes, _ := json.Marshal(newImage)
+	if cfg == nil {
+		return CreateContainerConfig{}, errors.New("docker: container Config is empty")
+	}
+	var imgCfg map[string]json.RawMessage
+	if len(oldImage.Config) > 0 {
+		if err := json.Unmarshal(oldImage.Config, &imgCfg); err != nil {
+			return CreateContainerConfig{}, fmt.Errorf("docker: decode old image Config: %w", err)
+		}
+	}
+	// A nil imgCfg (image built with no config at all) means every
+	// container field was user-set; the subtraction below is a no-op.
+
+	var hostCfg map[string]json.RawMessage
+	if len(insp.HostConfig) > 0 && string(insp.HostConfig) != "null" {
+		if err := json.Unmarshal(insp.HostConfig, &hostCfg); err != nil {
+			return CreateContainerConfig{}, fmt.Errorf("docker: decode HostConfig: %w", err)
+		}
+	}
+
+	if err := subtractImageDefaults(cfg, imgCfg, hostCfg); err != nil {
+		return CreateContainerConfig{}, err
+	}
+	imgBytes, err := json.Marshal(newImage)
+	if err != nil {
+		return CreateContainerConfig{}, fmt.Errorf("docker: encode image: %w", err)
+	}
 	cfg["Image"] = imgBytes
 
-	// Re-marshal merged Config.
 	cfgBytes, err := json.Marshal(cfg)
 	if err != nil {
 		return CreateContainerConfig{}, fmt.Errorf("docker: encode merged Config: %w", err)
+	}
+
+	hostCfgBytes := insp.HostConfig
+	carried, err := anonymousVolumeMounts(insp.Mounts, hostCfg)
+	if err != nil {
+		return CreateContainerConfig{}, err
+	}
+	if len(carried) > 0 {
+		if hostCfg == nil {
+			hostCfg = map[string]json.RawMessage{}
+		}
+		var existing []json.RawMessage
+		if raw, ok := hostCfg["Mounts"]; ok && string(raw) != "null" {
+			if err := json.Unmarshal(raw, &existing); err != nil {
+				return CreateContainerConfig{}, fmt.Errorf("docker: decode HostConfig.Mounts: %w", err)
+			}
+		}
+		for _, m := range carried {
+			b, err := json.Marshal(m)
+			if err != nil {
+				return CreateContainerConfig{}, fmt.Errorf("docker: encode carried mount: %w", err)
+			}
+			existing = append(existing, b)
+		}
+		if hostCfg["Mounts"], err = json.Marshal(existing); err != nil {
+			return CreateContainerConfig{}, fmt.Errorf("docker: encode HostConfig.Mounts: %w", err)
+		}
+		if hostCfgBytes, err = json.Marshal(hostCfg); err != nil {
+			return CreateContainerConfig{}, fmt.Errorf("docker: encode HostConfig: %w", err)
+		}
 	}
 
 	// Build NetworkingConfig.EndpointsConfig from NetworkSettings.Networks.
@@ -274,9 +357,309 @@ func NewCreateConfigFromInspect(insp *ContainerInspect, newImage string) (Create
 
 	return CreateContainerConfig{
 		Config:           cfgBytes,
-		HostConfig:       insp.HostConfig,
+		HostConfig:       hostCfgBytes,
 		NetworkingConfig: netCfg,
 	}, nil
+}
+
+// imageDefaultScalars are Config fields the daemon fills from the image when
+// the create request leaves them empty; equal means "inherited".
+var imageDefaultScalars = []string{"WorkingDir", "User", "StopSignal", "Shell", "OnBuild", "ArgsEscaped"}
+
+// subtractImageDefaults removes from cfg every value that equals the old
+// image's default, so the daemon fills that field from the new image.
+func subtractImageDefaults(cfg, img, hostCfg map[string]json.RawMessage) error {
+	for _, k := range imageDefaultScalars {
+		if v, ok := cfg[k]; ok && jsonEqual(v, img[k]) {
+			delete(cfg, k)
+		}
+	}
+
+	// Entrypoint and Cmd: the daemon only inherits the image's Cmd when
+	// the create request sets no Entrypoint, so Cmd is a default only
+	// when Entrypoint is (Watchtower's rule).
+	if jsonEqual(cfg["Entrypoint"], img["Entrypoint"]) {
+		delete(cfg, "Entrypoint")
+		if jsonEqual(cfg["Cmd"], img["Cmd"]) {
+			delete(cfg, "Cmd")
+		}
+	}
+
+	if err := subtractEnv(cfg, img); err != nil {
+		return err
+	}
+	if err := subtractMap(cfg, img, "Labels", true); err != nil {
+		return err
+	}
+	if err := subtractMap(cfg, img, "Volumes", false); err != nil {
+		return err
+	}
+	if err := subtractMap(cfg, img, "ExposedPorts", false); err != nil {
+		return err
+	}
+	if err := reExposeBoundPorts(cfg, hostCfg); err != nil {
+		return err
+	}
+	return subtractHealthcheck(cfg, img)
+}
+
+// subtractEnv drops "K=V" entries that appear verbatim in the image's Env.
+func subtractEnv(cfg, img map[string]json.RawMessage) error {
+	raw, ok := cfg["Env"]
+	if !ok || string(raw) == "null" {
+		return nil
+	}
+	var env, imgEnv []string
+	if err := json.Unmarshal(raw, &env); err != nil {
+		return fmt.Errorf("docker: decode Config.Env: %w", err)
+	}
+	if r, ok := img["Env"]; ok && string(r) != "null" {
+		if err := json.Unmarshal(r, &imgEnv); err != nil {
+			return fmt.Errorf("docker: decode image Config.Env: %w", err)
+		}
+	}
+	inImage := make(map[string]bool, len(imgEnv))
+	for _, e := range imgEnv {
+		inImage[e] = true
+	}
+	kept := make([]string, 0, len(env))
+	for _, e := range env {
+		if !inImage[e] {
+			kept = append(kept, e)
+		}
+	}
+	if len(kept) == 0 {
+		delete(cfg, "Env")
+		return nil
+	}
+	b, err := json.Marshal(kept)
+	if err != nil {
+		return fmt.Errorf("docker: encode Config.Env: %w", err)
+	}
+	cfg["Env"] = b
+	return nil
+}
+
+// subtractMap drops keys of the object cfg[key] that the image also sets.
+// With matchValue, a key is dropped only when its value is the same too
+// (a label the user overrode keeps the user's value).
+func subtractMap(cfg, img map[string]json.RawMessage, key string, matchValue bool) error {
+	raw, ok := cfg[key]
+	if !ok || string(raw) == "null" {
+		return nil
+	}
+	var m, im map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &m); err != nil {
+		return fmt.Errorf("docker: decode Config.%s: %w", key, err)
+	}
+	if r, ok := img[key]; ok && string(r) != "null" {
+		if err := json.Unmarshal(r, &im); err != nil {
+			return fmt.Errorf("docker: decode image Config.%s: %w", key, err)
+		}
+	}
+	for k, v := range m {
+		iv, inImage := im[k]
+		if inImage && (!matchValue || jsonEqual(v, iv)) {
+			delete(m, k)
+		}
+	}
+	if len(m) == 0 {
+		delete(cfg, key)
+		return nil
+	}
+	b, err := json.Marshal(m)
+	if err != nil {
+		return fmt.Errorf("docker: encode Config.%s: %w", key, err)
+	}
+	cfg[key] = b
+	return nil
+}
+
+// reExposeBoundPorts keeps every published port exposed after the image's
+// ExposedPorts were subtracted (Watchtower does the same).
+func reExposeBoundPorts(cfg, hostCfg map[string]json.RawMessage) error {
+	raw, ok := hostCfg["PortBindings"]
+	if !ok || string(raw) == "null" {
+		return nil
+	}
+	var bindings map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &bindings); err != nil {
+		return fmt.Errorf("docker: decode HostConfig.PortBindings: %w", err)
+	}
+	if len(bindings) == 0 {
+		return nil
+	}
+	exposed := map[string]json.RawMessage{}
+	if r, ok := cfg["ExposedPorts"]; ok && string(r) != "null" {
+		if err := json.Unmarshal(r, &exposed); err != nil {
+			return fmt.Errorf("docker: decode Config.ExposedPorts: %w", err)
+		}
+	}
+	for p := range bindings {
+		if _, ok := exposed[p]; !ok {
+			exposed[p] = json.RawMessage(`{}`)
+		}
+	}
+	b, err := json.Marshal(exposed)
+	if err != nil {
+		return fmt.Errorf("docker: encode Config.ExposedPorts: %w", err)
+	}
+	cfg["ExposedPorts"] = b
+	return nil
+}
+
+// subtractHealthcheck drops each Healthcheck field equal to the image's;
+// the daemon merges a partial Healthcheck with the image's field by field.
+func subtractHealthcheck(cfg, img map[string]json.RawMessage) error {
+	raw, ok := cfg["Healthcheck"]
+	if !ok || string(raw) == "null" {
+		return nil
+	}
+	var hc, ihc map[string]json.RawMessage
+	if err := json.Unmarshal(raw, &hc); err != nil {
+		return fmt.Errorf("docker: decode Config.Healthcheck: %w", err)
+	}
+	if r, ok := img["Healthcheck"]; ok && string(r) != "null" {
+		if err := json.Unmarshal(r, &ihc); err != nil {
+			return fmt.Errorf("docker: decode image Config.Healthcheck: %w", err)
+		}
+	}
+	for k, v := range hc {
+		if jsonEqual(v, ihc[k]) {
+			delete(hc, k)
+		}
+	}
+	if len(hc) == 0 {
+		delete(cfg, "Healthcheck")
+		return nil
+	}
+	b, err := json.Marshal(hc)
+	if err != nil {
+		return fmt.Errorf("docker: encode Config.Healthcheck: %w", err)
+	}
+	cfg["Healthcheck"] = b
+	return nil
+}
+
+// jsonEqual compares two JSON values semantically. An absent value, JSON
+// null and the type's zero value ("", 0, false, [], {}) are all treated as
+// "unset", matching how the daemon decides whether to inherit a default.
+func jsonEqual(a, b json.RawMessage) bool {
+	var av, bv any
+	if len(a) > 0 {
+		if err := json.Unmarshal(a, &av); err != nil {
+			return false
+		}
+	}
+	if len(b) > 0 {
+		if err := json.Unmarshal(b, &bv); err != nil {
+			return false
+		}
+	}
+	if isUnsetJSON(av) && isUnsetJSON(bv) {
+		return true
+	}
+	return reflect.DeepEqual(av, bv)
+}
+
+func isUnsetJSON(v any) bool {
+	switch t := v.(type) {
+	case nil:
+		return true
+	case string:
+		return t == ""
+	case float64:
+		return t == 0
+	case bool:
+		return !t
+	case []any:
+		return len(t) == 0
+	case map[string]any:
+		return len(t) == 0
+	default:
+		return false
+	}
+}
+
+// carriedMount is the HostConfig.Mounts entry used to reattach a volume.
+type carriedMount struct {
+	Type     string `json:"Type"`
+	Source   string `json:"Source"`
+	Target   string `json:"Target"`
+	ReadOnly bool   `json:"ReadOnly,omitempty"`
+}
+
+// anonymousVolumeMounts returns the container's volume mounts that are not
+// declared by HostConfig.Binds or HostConfig.Mounts: anonymous volumes
+// created from an image VOLUME or a bare `-v /path`. Without them in the
+// create request the daemon would give the new container a fresh, empty
+// volume and strand the data in a dangling one.
+func anonymousVolumeMounts(mountsRaw json.RawMessage, hostCfg map[string]json.RawMessage) ([]carriedMount, error) {
+	if len(mountsRaw) == 0 || string(mountsRaw) == "null" {
+		return nil, nil
+	}
+	var mounts []struct {
+		Type        string `json:"Type"`
+		Name        string `json:"Name"`
+		Destination string `json:"Destination"`
+		RW          bool   `json:"RW"`
+	}
+	if err := json.Unmarshal(mountsRaw, &mounts); err != nil {
+		return nil, fmt.Errorf("docker: decode Mounts: %w", err)
+	}
+	declared, err := declaredMountTargets(hostCfg)
+	if err != nil {
+		return nil, err
+	}
+	var out []carriedMount
+	for _, m := range mounts {
+		if m.Type != "volume" {
+			continue
+		}
+		dst := path.Clean(m.Destination)
+		if declared[dst] {
+			continue
+		}
+		if m.Name == "" {
+			// A volume we cannot name cannot be reattached; recreating
+			// would silently orphan its data.
+			return nil, fmt.Errorf("docker: volume mount at %s has no name; refusing to recreate without it", m.Destination)
+		}
+		out = append(out, carriedMount{Type: "volume", Source: m.Name, Target: dst, ReadOnly: !m.RW})
+	}
+	return out, nil
+}
+
+// declaredMountTargets returns the container paths HostConfig already
+// mounts through Binds ("src:dst[:opts]") or Mounts.
+func declaredMountTargets(hostCfg map[string]json.RawMessage) (map[string]bool, error) {
+	out := map[string]bool{}
+	if raw, ok := hostCfg["Binds"]; ok && string(raw) != "null" {
+		var binds []string
+		if err := json.Unmarshal(raw, &binds); err != nil {
+			return nil, fmt.Errorf("docker: decode HostConfig.Binds: %w", err)
+		}
+		for _, b := range binds {
+			parts := strings.Split(b, ":")
+			dst := parts[0]
+			if len(parts) >= 2 {
+				dst = parts[1]
+			}
+			out[path.Clean(dst)] = true
+		}
+	}
+	if raw, ok := hostCfg["Mounts"]; ok && string(raw) != "null" {
+		var ms []struct {
+			Target string `json:"Target"`
+		}
+		if err := json.Unmarshal(raw, &ms); err != nil {
+			return nil, fmt.Errorf("docker: decode HostConfig.Mounts: %w", err)
+		}
+		for _, m := range ms {
+			out[path.Clean(m.Target)] = true
+		}
+	}
+	return out, nil
 }
 
 // CreateContainer creates a new container with the given name and config,

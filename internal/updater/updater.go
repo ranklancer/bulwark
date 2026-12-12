@@ -39,6 +39,7 @@ import (
 type DockerClient interface {
 	PullImage(ctx context.Context, ref string) error
 	InspectContainer(ctx context.Context, id string) (*docker.ContainerInspect, error)
+	InspectImage(ctx context.Context, idOrRef string) (*docker.ImageInspect, error)
 	StopContainer(ctx context.Context, id string, timeoutSec int) error
 	StartContainer(ctx context.Context, id string) error
 	RemoveContainer(ctx context.Context, id string, force bool) error
@@ -269,6 +270,17 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		return res
 	}
 
+	// --- 1.6. Build the create config before touching the container ------
+	// The new container's config is the old one minus the old image's
+	// defaults, so it needs the old image's config. Building it here, before
+	// stop, means a missing image or a config we cannot rebuild faithfully
+	// aborts with the old container still running.
+	createCfg, err := u.buildCreateConfig(ctx, insp, targetImage)
+	if err != nil {
+		res.Err = fmt.Errorf("build create config: %w", err)
+		return res
+	}
+
 	// --- 2.4. Auto-infer SnapshotTarget when the operator opted in via
 	// the bulwark.snapshot.auto label and didn't supply an explicit
 	// dataset. Walks the container's HostConfig.Binds against the
@@ -334,13 +346,6 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	}
 
 	// --- 5. Create the new container ---------------------------------------
-	createCfg, err := docker.NewCreateConfigFromInspect(insp, targetImage)
-	if err != nil {
-		_ = u.rollbackPreserved(ctx, insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
-		res.RolledBack = true
-		res.Err = fmt.Errorf("build create config: %w", err)
-		return res
-	}
 	newID, err := u.Docker.CreateContainer(ctx, originalName, createCfg)
 	if err != nil {
 		_ = u.rollbackPreserved(ctx, insp.ID, originalName, preservedName, "", res.SnapshotID, hctx, opts.RollbackHook, hookRunner, logger)
@@ -397,6 +402,23 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	}
 	logger.Info("updater: update applied", "container", originalName, "new_id", newID, "old_id", insp.ID)
 	return res
+}
+
+// buildCreateConfig inspects the image the container was created from and
+// rebuilds the create body for targetImage. Fails closed: without the old
+// image's config, user-set fields cannot be told from inherited defaults.
+func (u *Updater) buildCreateConfig(ctx context.Context, insp *docker.ContainerInspect, targetImage string) (docker.CreateContainerConfig, error) {
+	if insp.Image == "" {
+		return docker.CreateContainerConfig{}, errors.New("container inspect has no image ID")
+	}
+	oldImage, err := u.Docker.InspectImage(ctx, insp.Image)
+	if err != nil {
+		return docker.CreateContainerConfig{}, fmt.Errorf("inspect old image %s: %w", insp.Image, err)
+	}
+	if oldImage == nil {
+		return docker.CreateContainerConfig{}, fmt.Errorf("old image %s not found", insp.Image)
+	}
+	return docker.NewCreateConfigFromInspect(insp, oldImage, targetImage)
 }
 
 // trimHookOutput is a tiny helper for surfacing hook stdout/stderr in

@@ -233,9 +233,10 @@ func (item containerListItem) normalize() Container {
 
 // imageInspect mirrors /images/<id>/json. We extract only what we need.
 type imageInspect struct {
-	ID          string   `json:"Id"`
-	RepoTags    []string `json:"RepoTags"`
-	RepoDigests []string `json:"RepoDigests"`
+	ID          string          `json:"Id"`
+	RepoTags    []string        `json:"RepoTags"`
+	RepoDigests []string        `json:"RepoDigests"`
+	Config      json.RawMessage `json:"Config"`
 }
 
 func (i imageInspect) normalize() *ImageInspect {
@@ -243,5 +244,6 @@ func (i imageInspect) normalize() *ImageInspect {
 		ID:          i.ID,
 		RepoTags:    append([]string(nil), i.RepoTags...),
 		RepoDigests: append([]string(nil), i.RepoDigests...),
+		Config:      i.Config,
 	}
 }
