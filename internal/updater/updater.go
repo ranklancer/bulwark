@@ -269,8 +269,8 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	// --- 1.45. An auto-inferred snapshot target (ApplyOptions.
 	// SnapshotInferred) is only trusted while no other running container
 	// shares it; the caller resolved it with InferSnapshotTarget, and the
-	// check runs again before the snapshot and before any restore. A
-	// missing target is refused here, before any side effect.
+	// check runs again right before the snapshot. A missing target is
+	// refused here, before any side effect.
 	if opts.SnapshotInferred && opts.SnapshotTarget == "" {
 		res.Err = errors.New("snapshot auto-infer: no inferred target supplied")
 		return res

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"log/slog"
+	"strings"
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/configstore"
@@ -95,6 +96,16 @@ type applyCandidate struct {
 	project string
 	opts    updater.ApplyOptions
 	held    *applyOutcome
+	// proceeding are records about an update that goes ahead (break-glass
+	// used, warn-mode would-block). They are written only when the update
+	// is actually attempted, so a stack-skipped update never reads as if
+	// an override had been used on it.
+	proceeding []applyRecord
+}
+
+// applyRecord is one deferred audit entry plus live event.
+type applyRecord struct {
+	action, eventType, detail string
 }
 
 // runApplyPhase is the apply pipeline shared by the real run and dry-run.
@@ -139,6 +150,7 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 			// Unusable bulwark.* labels hold the container (it is never
 			// auto-applied) and, like any hold, its compose project.
 			markHeld(project, r.Container.Name)
+			rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, "unusable bulwark.* labels: "+strings.Join(r.LabelProblems, "; "))
 			continue
 		}
 		if !eligibleForApply(r, rec.st) {
@@ -171,6 +183,9 @@ func runApplyPhase(ctx context.Context, results []scanner.Result, u *updater.Upd
 				rec.record(r, store.ActionStackSkipped, api.EventApplyStackSkipped, fmt.Sprintf("compose project %q: peer %q %s", c.project, peer, why))
 				continue
 			}
+		}
+		for _, p := range c.proceeding {
+			rec.record(r, p.action, p.eventType, p.detail)
 		}
 		if rec.dryRun {
 			out[r.Container.Name] = applyOutcome{Success: true, NewImage: r.Reference.String(), OldImage: r.Container.Image}
@@ -228,7 +243,7 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 			}
 			detail := "break-glass: " + reason + " - " + verdict.Summary()
 			logger.Warn("apply: trust gate overridden by break-glass", "container", r.Container.Name, "image", r.Container.Image, "reason", reason, "dry_run", rec.dryRun)
-			rec.record(r, store.ActionApplyBreakGlass, api.EventApplyBreakGlass, detail)
+			c.proceeding = append(c.proceeding, applyRecord{store.ActionApplyBreakGlass, api.EventApplyBreakGlass, detail})
 		case verify.DecisionWarn:
 			// the design notes warn/observe: surface what WOULD block, then let the
 			// apply proceed (warn never holds). Previously this verdict was
@@ -237,7 +252,7 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 			// would-block set and progress warn -> identities -> block.
 			warnDetail := "would-block (warn mode) [" + string(verdict.Remediation()) + "]: " + verdict.Summary()
 			logger.Warn("apply: trust-gate would-block (warn mode)", "container", r.Container.Name, "image", r.Container.Image, "remediation", string(verdict.Remediation()), "reason", verdict.Summary(), "dry_run", rec.dryRun)
-			rec.record(r, store.ActionApplyWouldBlock, api.EventApplyWouldBlock, warnDetail)
+			c.proceeding = append(c.proceeding, applyRecord{store.ActionApplyWouldBlock, api.EventApplyWouldBlock, warnDetail})
 		}
 	}
 	opts := updater.ApplyOptions{}
@@ -257,9 +272,9 @@ func prepareApply(ctx context.Context, r scanner.Result, u *updater.Updater, rec
 		// slip through (argument injection, e.g. a leading "-").
 		if err := types.ValidateSnapshotTarget(plan.Dataset); err != nil {
 			detail := "snapshot target refused (" + plan.Reason + "): " + err.Error()
-			logger.Error("apply: refused", "container", r.Container.Name, "reason", detail, "dry_run", rec.dryRun)
-			rec.record(r, store.ActionAppliedFailed, api.EventApplyFailed, detail)
-			return hold(applyOutcome{Err: fmt.Errorf("%s", detail)})
+			logger.Error("apply: held, snapshot target refused", "container", r.Container.Name, "reason", detail, "dry_run", rec.dryRun)
+			rec.record(r, store.ActionApplyBlocked, api.EventApplyBlocked, detail)
+			return hold(applyOutcome{Blocked: true, HoldReason: detail})
 		}
 	}
 	// A container that asks for a snapshot is never applied without one:

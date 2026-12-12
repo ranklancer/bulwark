@@ -9,12 +9,15 @@ import (
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/api"
+	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/snapshot"
 	"github.com/ranklancer/bulwark/internal/snapshot/detect"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/internal/verify"
 	"github.com/ranklancer/bulwark/pkg/types"
 )
 
@@ -29,8 +32,10 @@ func stackFixture(appLabels map[string]string) ([]scanner.Result, *stubUpdaterDo
 		for k, v := range extra {
 			labels[k] = v
 		}
+		ref, _ := registry.Parse("example.com/" + name + ":1")
 		return scanner.Result{
 			Container:      docker.Container{ID: id, Name: name, Image: "example.com/" + name + ":1", Labels: labels},
+			Reference:      ref,
 			LocalDigest:    "sha256:old",
 			RegistryDigest: "sha256:new",
 			Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
@@ -210,4 +215,113 @@ func TestNewApplyUpdater_MountTableErrorIsNotFatal(t *testing.T) {
 	if err != nil || u == nil || u.MountTable != nil {
 		t.Fatalf("got u=%v err=%v, want an updater with no mount table", u, err)
 	}
+}
+
+// refSigVerifier fails the signature axis only for refs containing bad.
+type refSigVerifier struct{ bad string }
+
+func (v refSigVerifier) Verify(_ context.Context, ref string, _ verify.SignaturePolicy) verify.SignatureResult {
+	return verify.SignatureResult{Evaluated: true, Verified: !strings.Contains(ref, v.bad)}
+}
+
+func sigGate(mode verify.Mode, bad string) *verify.Gate {
+	return &verify.Gate{
+		Policy: verify.Policy{
+			Enabled:   true,
+			Signature: verify.SignaturePolicy{Mode: mode, Identities: []verify.Identity{{SANRegexp: ".*"}}},
+		},
+		Signature: refSigVerifier{bad: bad},
+	}
+}
+
+// A trust-gate block on app holds db too, though db comes first in
+// dependency order.
+func TestApplyEligibleUpdates_TrustGateBlockHoldsComposeStack(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), sigGate(verify.ModeBlock, "app"), api.NewMetrics(), nil)
+	if oc := out["app"]; !oc.Blocked {
+		t.Fatalf("app must be blocked by the gate, got %+v", oc)
+	}
+	if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" {
+		t.Fatalf("db must be stack-skipped behind blocked app, got %+v", oc)
+	}
+	if len(stub.pullOrder) != 0 {
+		t.Fatalf("nothing in a held stack may be pulled, pulled %v", stub.pullOrder)
+	}
+}
+
+// A refused snapshot dataset (argument-like value from an old dashboard
+// override) is a hold of the container and its whole stack.
+func TestApplyEligibleUpdates_RefusedDatasetHoldsComposeStack(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	bad := "-r tank"
+	lookup := func(name string) configstore.ContainerOverride {
+		if name == "app" {
+			return configstore.ContainerOverride{SnapshotDataset: &bad}
+		}
+		return configstore.ContainerOverride{}
+	}
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), lookup)
+	if oc := out["app"]; !oc.Blocked || !strings.Contains(oc.HoldReason, "snapshot target refused") {
+		t.Fatalf("app must be held, got %+v", oc)
+	}
+	if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" {
+		t.Fatalf("db must be stack-skipped, got %+v", oc)
+	}
+	if len(stub.pullOrder) != 0 {
+		t.Fatalf("nothing in a held stack may be pulled, pulled %v", stub.pullOrder)
+	}
+}
+
+// A warn-mode would-block is recorded only for an update that is attempted:
+// db is stack-skipped behind held app, so db gets no would-block record.
+func TestApplyEligibleUpdates_ProceedingRecordsOnlyWhenAttempted(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(map[string]string{"bulwark.snapshot.dataset": "tank/app"})
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), sigGate(verify.ModeWarn, "db"), api.NewMetrics(), nil)
+	events, err := st.ReadAudit(20)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, e := range events {
+		if e.Container == "db" && e.Action == store.ActionApplyWouldBlock {
+			t.Fatalf("would-block recorded for a stack-skipped update: %+v", e)
+		}
+	}
+	// Without the hold, db is attempted and its would-block is recorded.
+	st2 := openStore(t)
+	results, stub = stackFixture(nil)
+	upd = &updater.Updater{Docker: stub, Logger: slog.Default()}
+	applyEligibleUpdates(context.Background(), results, upd, st2, nil, slog.Default(), sigGate(verify.ModeWarn, "db"), api.NewMetrics(), nil)
+	events, _ = st2.ReadAudit(20)
+	found := false
+	for _, e := range events {
+		if e.Container == "db" && e.Action == store.ActionApplyWouldBlock {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("attempted update must record its would-block: %+v", events)
+	}
+}
+
+// The label-problem hold is in the audit trail under the held container.
+func TestApplyEligibleUpdates_LabelProblemHoldIsAudited(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	results[0].LabelProblems = []string{"bulwark.risk: unknown value"}
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	events, _ := st.ReadAudit(20)
+	for _, e := range events {
+		if e.Container == "app" && e.Action == store.ActionApplyBlocked && strings.Contains(e.Detail, "unusable bulwark.* labels") {
+			return
+		}
+	}
+	t.Fatalf("no apply.blocked audit for app's label hold: %+v", events)
 }

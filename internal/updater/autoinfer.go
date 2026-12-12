@@ -23,7 +23,7 @@ type containerLister interface {
 // refusal). The apply pipeline calls it before deciding to apply, turns a
 // refusal into a hold, and passes the result back as
 // ApplyOptions.SnapshotTarget with SnapshotInferred set, so the updater
-// re-runs the same check before the snapshot and before a restore.
+// re-runs the same check right before the snapshot.
 func (u *Updater) InferSnapshotTarget(ctx context.Context, containerID string) (string, error) {
 	if u.Docker == nil {
 		return "", errors.New("no docker client to inspect the container")
