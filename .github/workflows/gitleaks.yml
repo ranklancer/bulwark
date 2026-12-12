@@ -39,9 +39,15 @@ jobs:
           sudo install -m 0755 gitleaks /usr/local/bin/gitleaks
           gitleaks version
 
-      - name: Scan full history
+      - name: Scan full history of the ref under test
         # --redact keeps secret VALUES out of CI logs; --exit-code 1 fails the build on any finding.
-        run: gitleaks detect --source . --redact --verbose --exit-code 1 --report-format sarif --report-path gitleaks.sarif
+        # --log-opts=HEAD scopes the scan to every commit reachable from the
+        # commit under test (the PR merge commit, or the main commit). Without
+        # it gitleaks runs `git log --all` over every fetched branch, so one
+        # unrelated branch with a finding turned main and every PR red.
+        # Full reachable history (not just base..head, as gitleaks-action
+        # does) keeps re-checking main's history with the current rules.
+        run: gitleaks detect --source . --log-opts=HEAD --redact --verbose --exit-code 1 --report-format sarif --report-path gitleaks.sarif
 
       - name: Upload SARIF report
         if: always()
