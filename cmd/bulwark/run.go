@@ -332,9 +332,12 @@ Flags:`)
 	// an external binary. verifyExplicit keeps the DIUN reconcile hook tied to
 	// an operator-enabled gate, as before.
 	verifyExplicit := loaded != nil && loaded.Verify.Enabled
-	verifyCfg := loaded
-	if verifyCfg == nil {
-		verifyCfg = config.Defaults()
+	// Default a copy so the --apply verify default never leaks into the
+	// config the rest of the daemon reads.
+	verifyCfg := config.Defaults()
+	if loaded != nil {
+		c := *loaded
+		verifyCfg = &c
 	}
 	if warning, err := verifyCfg.ApplyVerifyDefaults(*apply); err != nil {
 		return fmt.Errorf("run: %w", err)

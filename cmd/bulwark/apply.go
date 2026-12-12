@@ -74,9 +74,16 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 			continue
 		}
 		tier, why := applyEligibility(r, st, gate)
-		if tier == tierHold {
+		if tier == tierHold || tier == tierFailedHold {
 			if why != "" {
 				logger.Info("apply: held for review", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "reason", why)
+			}
+			// A held failure still blocks its stack: dependents must not move
+			// onto a new image while this one stays on the old one.
+			if p := r.Container.ComposeProject(); tier == tierFailedHold && p != "" {
+				if _, seen := failedStacks[p]; !seen {
+					failedStacks[p] = r.Container.Name
+				}
 			}
 			continue
 		}
@@ -277,10 +284,11 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		// held until a human approves it again. A verify-before-pull block is
 		// not a failure of the update itself (nothing was touched) and is
 		// re-evaluated every cycle.
-		// A daemon shutdown (context cancelled, not timed out) that interrupts
-		// an update before any rollback is not a verdict on the image either.
+		// An update interrupted by daemon shutdown (its error is a context
+		// cancellation, not a timeout) before any rollback is not a verdict
+		// on the image either.
 		// A deadline (e.g. the API-triggered scan timeout) still counts.
-		if !oc.Success && !res.VerifyBlocked && (res.RolledBack || !errors.Is(ctx.Err(), context.Canceled)) {
+		if !oc.Success && !res.VerifyBlocked && (res.RolledBack || !errors.Is(res.Err, context.Canceled)) {
 			if err := st.RecordFailedApply(store.FailedApplyRecord{
 				FailedApplyKey: store.FailedApplyKey{ContainerName: r.Container.Name, RegistryDigest: r.RegistryDigest},
 				Image:          r.Container.Image,
@@ -328,7 +336,7 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, gate *verify
 			continue
 		}
 		tier, why := applyEligibility(r, st, gate)
-		if tier == tierHold {
+		if tier == tierHold || tier == tierFailedHold {
 			if why != "" {
 				logger.Info("apply (dry-run): held for review", "container", r.Container.Name, "reason", why)
 			}
@@ -375,6 +383,9 @@ const (
 	// tierSigned: a SAFE, unpinned update that may apply only if the trust
 	// gate verifies a trusted signature in block mode.
 	tierSigned
+	// tierFailedHold: held because this digest failed or rolled back before
+	// and was not approved again. Its compose peers must stay skipped.
+	tierFailedHold
 )
 
 // applyEligibility implements maintainer decision C (scan every update, pin
@@ -443,7 +454,7 @@ func applyEligibility(r scanner.Result, st *store.Store, gate *verify.Gate) (app
 		if failed.RolledBack {
 			what = "rolled back"
 		}
-		return tierHold, fmt.Sprintf("this digest %s at %s; approve it again to retry", what, failed.FailedAt.UTC().Format(time.RFC3339))
+		return tierFailedHold, fmt.Sprintf("this digest %s at %s; approve it again to retry", what, failed.FailedAt.UTC().Format(time.RFC3339))
 	}
 	if approved {
 		return tierPinned, ""

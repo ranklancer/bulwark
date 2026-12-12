@@ -162,7 +162,7 @@ func TestU10e_FailedPullHeldDespiteOlderApproval(t *testing.T) {
 	results := []scanner.Result{u10eResult(types.RiskReview)}
 	applyEligibleUpdates(context.Background(), results, upd, st, nil, quietLogger(), scanGate(), api.NewMetrics(), nil)
 	tier, why := applyEligibility(results[0], st, scanGate())
-	if tier != tierHold || !strings.Contains(why, "approve it again") {
+	if tier != tierFailedHold || !strings.Contains(why, "approve it again") {
 		t.Fatalf("want a hold asking for re-approval, got %v %q", tier, why)
 	}
 }
@@ -332,7 +332,7 @@ func TestU10e_UnrecordedFailureBackstop(t *testing.T) {
 	r.Container.Name, r.RegistryDigest = "lidarr", digest
 	t.Cleanup(unrecordedFailures.reset)
 	unrecordedFailures.add(store.FailedApplyKey{ContainerName: "lidarr", RegistryDigest: digest}, time.Now().UTC(), true)
-	if tier, why := applyEligibility(r, st, scanGate()); tier != tierHold || !strings.Contains(why, "rolled back") {
+	if tier, why := applyEligibility(r, st, scanGate()); tier != tierFailedHold || !strings.Contains(why, "rolled back") {
 		t.Fatalf("an unrecorded failure must still hold in this process, got %v %q", tier, why)
 	}
 	approveAt(t, st, "lidarr", digest, time.Now().UTC().Add(time.Second))
@@ -388,7 +388,7 @@ func TestU10e_NewerBackstopFailureWins(t *testing.T) {
 		t.Fatal("re-approval after the stored failure releases it")
 	}
 	unrecordedFailures.add(key, t1.Add(2*time.Minute), true)
-	if tier, _ := applyEligibility(u10eResult(types.RiskSafe), st, scanGate()); tier != tierHold {
+	if tier, _ := applyEligibility(u10eResult(types.RiskSafe), st, scanGate()); tier != tierFailedHold {
 		t.Fatal("a newer unrecorded failure must hold despite the older stored one")
 	}
 }
@@ -438,5 +438,55 @@ func TestU10e_BreakGlassDoesNotCoverUnscanned(t *testing.T) {
 				t.Fatalf("break-glass must not apply an unscanned digest, got %+v pulls=%d", oc, stub.pulls)
 			}
 		})
+	}
+}
+
+// Review 4, finding 1: a dependency held by the failure memory keeps its
+// compose dependents skipped on later cycles (no half-updated stack).
+func TestU10e_FailedDependencyKeepsStackSkipped(t *testing.T) {
+	st, _ := store.Open(t.TempDir())
+	fd, fr, stubDoc := buildComposeFixture(t, []composeSpec{
+		{name: "db", project: "demo", imageRef: "ghcr.io/owner/db:1.0", imageID: "sha256:l-db"},
+		{name: "web", project: "demo", dependsOn: "db:service_started:true", imageRef: "ghcr.io/owner/web:1.0", imageID: "sha256:l-web"},
+	}, docker.HealthUnhealthy)
+	upd := &updater.Updater{Docker: stubDoc, HealthTimeout: 50 * time.Millisecond, HealthInterval: time.Millisecond, StartupGrace: time.Millisecond}
+	pinAll(t, st, fd, fr)
+	deps := scanDeps{Docker: fd, Registry: fr, Store: st, Updater: upd, Gate: scanGate()}
+	for cycle := 1; cycle <= 2; cycle++ {
+		var stdout, stderr bytes.Buffer
+		if err := cmdScanWith([]string{"--no-fetch-notes", "--no-color", "--apply"}, &stdout, &stderr, deps); err != nil {
+			t.Fatalf("cycle %d: %v", cycle, err)
+		}
+		if got := atomic.LoadInt32(&stubDoc.pulls); got != 1 {
+			t.Fatalf("cycle %d: pulls = %d, want 1 (db once, web never while db is held)", cycle, got)
+		}
+	}
+}
+
+// Acceptance (daemon): `run --apply` with verify explicitly off logs the loud
+// warning at startup.
+func TestU10e_RunWarnsWhenVerifyExplicitlyOff(t *testing.T) {
+	cfgPath := t.TempDir() + "/bulwark.yaml"
+	if err := os.WriteFile(cfgPath, []byte("verify:\n  enabled: false\nsnapshots:\n  allow_apply_without_backend: true\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addr := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	var stdout, stderr bytes.Buffer
+	done := make(chan error, 1)
+	go func() {
+		done <- cmdRunWith([]string{"--listen", addr, "--config", cfgPath, "--no-docker", "--apply", "--data-dir", t.TempDir(), "--no-fetch-notes"},
+			&stdout, &stderr, runDeps{Ctx: ctx, Updater: &updater.Updater{}})
+	}()
+	select {
+	case err := <-done:
+		t.Fatalf("run exited early: %v; stderr=%s", err, stderr.String())
+	case <-time.After(500 * time.Millisecond):
+	}
+	cancel()
+	<-done
+	if !strings.Contains(stderr.String(), "NOTHING will auto-apply") {
+		t.Fatalf("run --apply with verify off must warn loudly at startup; stderr=%s", stderr.String())
 	}
 }

@@ -386,7 +386,7 @@ func (c *Config) VerifyWarnings() []string {
 // verify was off fails startup instead of silently passing.
 //
 // It returns a non-empty warning when --apply runs with verify explicitly off:
-// no trust check runs, and only human-approved (pinned) updates auto-apply.
+// nothing is scanned, so nothing auto-applies (approved or not).
 // Without --apply it changes nothing.
 func (c *Config) ApplyVerifyDefaults(apply bool) (warning string, err error) {
 	if !apply {

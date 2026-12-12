@@ -73,6 +73,9 @@ With `--apply`, an update auto-applies only when **all** of these hold:
    Without one, nothing auto-applies, approved or not, and `--apply` only
    notifies; the daemon says so at startup. A digest with no scan report yet
    is unscanned, not clean: it is blocked until a report for it appears.
+   Reports must name the scanned image with its digest: a docker-scout or
+   registry-advisory report identified only by its filename never matches a
+   digest, so those images stay blocked (and get no security urgency).
 1. It is SAFE or REVIEW (BREAKING never auto-applies), its `bulwark.*` labels
    are usable, and it has a registry digest.
 2. Either a human approved (pinned) that exact digest with `bulwark queue

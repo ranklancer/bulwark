@@ -794,7 +794,7 @@ func isLikelyTTY(w io.Writer) bool {
 
 // attachVerifyGate wires the verify-before-pull trust gate onto upd for
 // `scan --apply`, using the same rule as the daemon: on unless the config says
-// verify.enabled: false (then a loud warning, and only pinned updates apply).
+// verify.enabled: false (then a loud warning, and nothing auto-applies).
 // It returns the gate so the deploy-time eligibility check sees the same
 // policy. A nil config means the built-in defaults. It fails closed (returns
 // the error) on a broken verify block or gate build.
