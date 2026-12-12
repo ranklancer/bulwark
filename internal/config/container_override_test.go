@@ -76,6 +76,11 @@ func TestValidateContainerOverrides(t *testing.T) {
 		{"root itself", "", map[string]Override{"db": {PreUpdateHook: "/hooks"}}, "outside hooks.hooks_root"},
 		{"sibling prefix", "", map[string]Override{"db": {PreUpdateHook: "/hooks-evil/x.sh"}}, "outside hooks.hooks_root"},
 		{"control char", "", map[string]Override{"db": {PreUpdateHook: "/hooks/x\n.sh"}}, "absolute path"},
+		{"trailing space in hook", "", map[string]Override{"db": {PreUpdateHook: "/hooks/x.sh "}}, "absolute path"},
+		{"leading slash name", "", map[string]Override{"/app-db": {RiskOverride: "review"}}, "without the leading slash"},
+		{"slash in name", "", map[string]Override{"a/b": {RiskOverride: "review"}}, "without the leading slash"},
+		{"space in name", "", map[string]Override{"db ": {RiskOverride: "review"}}, "without the leading slash"},
+		{"safe cannot lower", "", map[string]Override{"db": {RiskOverride: "safe"}}, "can only raise risk"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

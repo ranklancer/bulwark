@@ -284,10 +284,15 @@ overrides:
   # a failing pre-update hook aborts the update).
   #
   # Precedence: risk is the highest of the classifier, the stack override,
-  # every matching container override and the bulwark.risk label. A
-  # bulwark.hook.* label on the container beats the hook set here. When two
-  # matching patterns set the same hook to different paths the container is
-  # held from auto-apply until the config is fixed.
+  # every matching container override and the bulwark.risk label. A hook comes
+  # from the container's bulwark.hook.* label or from here; if both set it, or
+  # two matching patterns set it, to different paths, the container is held
+  # from auto-apply until they agree.
+  #
+  # The hook below must exist before you deploy this: put db-backup.sh in the
+  # host directory mounted read-only at /hooks (see the hooks mount in
+  # docker-compose.example.yaml). Until it exists, every approved *-db update
+  # fails at this hook and is not applied (fail closed).
   #
   # schedule, health_timeout, snapshot_dataset and classification_policy are
   # not implemented per container yet and are startup errors.

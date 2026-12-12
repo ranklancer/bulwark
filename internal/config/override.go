@@ -281,11 +281,22 @@ func (c *Config) validateContainerOverrides() error {
 		if strings.TrimSpace(key) == "" {
 			return errors.New("overrides.containers has an empty container name")
 		}
+		// Docker names never contain "/" (the API's leading slash is
+		// stripped) or whitespace, so such a key could never match and its
+		// risk_override or hook would be dead config.
+		if strings.ContainsRune(key, '/') || strings.ContainsFunc(key, unicode.IsSpace) {
+			return fmt.Errorf("overrides.containers.%s: container names have no \"/\" or whitespace (write the name as shown by docker ps, without the leading slash)", key)
+		}
 		if _, err := path.Match(key, ""); err != nil {
 			return fmt.Errorf("overrides.containers.%s: %q is not a valid name pattern: %w", key, key, err)
 		}
-		if ov.RiskOverride != "" && types.ParseRiskLevel(ov.RiskOverride) == types.RiskUnknown {
-			return fmt.Errorf("overrides.containers.%s.risk_override %q is invalid", key, ov.RiskOverride)
+		if ov.RiskOverride != "" {
+			switch types.ParseRiskLevel(ov.RiskOverride) {
+			case types.RiskUnknown:
+				return fmt.Errorf("overrides.containers.%s.risk_override %q is invalid", key, ov.RiskOverride)
+			case types.RiskSafe:
+				return fmt.Errorf("overrides.containers.%s.risk_override %q has no effect: overrides can only raise risk (use review or breaking)", key, ov.RiskOverride)
+			}
 		}
 		for field, p := range map[string]string{
 			"pre_update_hook": ov.PreUpdateHook, "post_update_hook": ov.PostUpdateHook, "rollback_hook": ov.RollbackHook,
@@ -293,7 +304,7 @@ func (c *Config) validateContainerOverrides() error {
 			if p == "" {
 				continue
 			}
-			if strings.ContainsFunc(p, unicode.IsControl) || !filepath.IsAbs(p) {
+			if p != strings.TrimSpace(p) || strings.ContainsFunc(p, unicode.IsControl) || !filepath.IsAbs(p) {
 				return fmt.Errorf("overrides.containers.%s.%s %q must be an absolute path", key, field, p)
 			}
 			rel, err := filepath.Rel(root, filepath.Clean(p))

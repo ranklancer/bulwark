@@ -182,7 +182,8 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		// Per-container health wait (bulwark.health.timeout); 0 = daemon default.
 		opts.HealthTimeout = docker.ParseLabels(r.Container.Labels).HealthTimeout
 		// Forward labels so verify-before-pull honors a break-glass override
-		// (operator-set labels only; see the hook comment above).
+		// (operator-set labels only: the scanner drops image-baked bulwark.*
+		// labels, see docker.OperatorLabels).
 		opts.Labels = r.Container.Labels
 		// Never carry an image-baked bulwark.* label onto the next image.
 		opts.DropLabels = r.ImageBakedLabels
@@ -278,10 +279,12 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, logger *slog
 			OldImage: r.Container.Image,
 		}
 		out[r.Container.Name] = oc
+		pre, post, rb := resolveHooks(r)
 		logger.Info("apply (dry-run): would apply",
 			"container", r.Container.Name,
 			"image", r.Container.Image,
-			"level", r.Assessment.Level.String())
+			"level", r.Assessment.Level.String(),
+			"pre_update_hook", pre, "post_update_hook", post, "rollback_hook", rb)
 		st.Audit(store.AuditEvent{
 			Action:    store.ActionApplied,
 			Container: r.Container.Name,
@@ -350,8 +353,10 @@ func adjustEventActions(events []notifier.Event, applyMap map[string]applyOutcom
 }
 
 // resolveHooks returns the pre-update, post-update and rollback hook paths
-// for one scan result. Precedence, per hook: the container's own
-// bulwark.hook.* label, then the merged overrides.containers entry, else none.
+// for one scan result: the container's own bulwark.hook.* label, else the
+// merged overrides.containers entry, else none. A label and an override that
+// set the same hook to different paths never reach here: the scanner holds
+// that container (hookSourceConflicts), so neither silently wins.
 //
 // Both sources are operator-only: the scanner drops bulwark.* labels baked
 // into the image (docker.OperatorLabels), the config file is the operator's,

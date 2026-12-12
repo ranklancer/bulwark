@@ -258,6 +258,11 @@ func TestNotImplementedZeroValueAccepted(t *testing.T) {
 	if _, err := Load(p); err != nil {
 		t.Fatalf("zero-valued not-implemented keys must be accepted: %v", err)
 	}
+	for _, body := range []string{"overrides:\n  containers: {}\n", "overrides:\n  containers:\n    x:\n      schedule: \"\"\n"} {
+		if _, err := Load(writeTemp(t, body)); err != nil {
+			t.Fatalf("zero-valued container override %q must be accepted: %v", body, err)
+		}
+	}
 }
 
 func TestLoad_UnknownKeyFailsWithPath(t *testing.T) {

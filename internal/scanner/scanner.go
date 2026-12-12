@@ -203,6 +203,7 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		// Two matching overrides.containers entries that disagree on a hook
 		// hold the container, exactly like an unusable label.
 		overrides.Problems = append(overrides.Problems, r.Override.Problems...)
+		overrides.Problems = append(overrides.Problems, hookSourceConflicts(c.Labels, r.Override)...)
 	}
 	if !overrides.Enabled {
 		r.Skipped = true
@@ -325,6 +326,26 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 	}
 	r.Assessment = assessment
 	return r
+}
+
+// hookSourceConflicts reports every hook that the container's own
+// bulwark.hook.* label and the matching overrides.containers entry both set,
+// to different paths. Neither source silently replaces the other (a label
+// must never quietly drop a backup hook the config asks for), so the
+// container is held until the operator makes them agree or removes one.
+func hookSourceConflicts(labels map[string]string, ov config.ContainerOverride) []string {
+	var out []string
+	for _, h := range []struct{ label, field, fromConfig string }{
+		{"bulwark.hook.pre-update", "pre_update_hook", ov.PreUpdateHook},
+		{"bulwark.hook.post-update", "post_update_hook", ov.PostUpdateHook},
+		{"bulwark.hook.rollback", "rollback_hook", ov.RollbackHook},
+	} {
+		if v := labels[h.label]; v != "" && h.fromConfig != "" && v != h.fromConfig {
+			out = append(out, fmt.Sprintf("label %s=%q disagrees with overrides.containers %s=%q; make them match or remove one",
+				h.label, v, h.field, h.fromConfig))
+		}
+	}
+	return out
 }
 
 // stackRiskOverride returns the parsed RiskLevel from the stack-level YAML

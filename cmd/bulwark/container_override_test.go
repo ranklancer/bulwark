@@ -61,12 +61,19 @@ func loadExampleConfig(t *testing.T) *config.Config {
 // hook runner that fails the pre-update hook when hookErr is non-nil.
 func overrideRun(t *testing.T, cfg *config.Config, name string, labels map[string]string, approve bool, hookErr error) (scanner.Result, applyOutcome, bool, *orderRunner, int32) {
 	t.Helper()
+	return overrideRunWith(t, cfg, name, labels, map[string]string{}, docker.HealthHealthy, approve, hookErr)
+}
+
+// overrideRunWith is overrideRun with the running image's labels and the
+// recreated container's health under the test's control.
+func overrideRunWith(t *testing.T, cfg *config.Config, name string, labels, imageLabels map[string]string, health docker.HealthStatus, approve bool, hookErr error) (scanner.Result, applyOutcome, bool, *orderRunner, int32) {
+	t.Helper()
 	const imageID = "sha256:running"
 	fd := &fakeDocker{
 		containers: []docker.Container{{ID: "old-id", Name: name, Image: coImage, ImageID: imageID, Labels: labels}},
 		images: map[string]*docker.ImageInspect{imageID: {
 			RepoDigests: []string{"ghcr.io/example/db@sha256:old"},
-			Labels:      map[string]string{},
+			Labels:      imageLabels,
 		}},
 	}
 	fr := &fakeRegistry{digests: map[string]string{coImage: "sha256:new"}}
@@ -94,7 +101,7 @@ func overrideRun(t *testing.T, cfg *config.Config, name string, labels map[strin
 		}
 	}
 	stubDoc := &stubUpdaterDocker{
-		startupHealth: docker.HealthHealthy,
+		startupHealth: health,
 		containers: map[string]*docker.ContainerInspect{"old-id": {
 			ID: "old-id", Name: "/" + name, ImageRef: coImage, Running: true,
 			Config:          json.RawMessage(`{"Image":"` + coImage + `"}`),
@@ -163,13 +170,70 @@ func TestContainerOverride_ExampleConfigDBOverride(t *testing.T) {
 		}
 	})
 
-	t.Run("a container label hook beats the override hook", func(t *testing.T) {
-		_, oc, ok, runner, _ := overrideRun(t, cfg, "app-db",
-			map[string]string{"bulwark.hook.pre-update": "/hooks/own.sh"}, true, nil)
-		if !ok || !oc.Success || len(runner.paths) != 1 || runner.paths[0] != "/hooks/own.sh" {
-			t.Fatalf("label hook must win; outcome=%+v paths=%v", oc, runner.paths)
+	t.Run("a label hook that disagrees with the override holds the container", func(t *testing.T) {
+		r, _, ok, runner, pulls := overrideRun(t, cfg, "app-db",
+			map[string]string{"bulwark.hook.pre-update": "/hooks/drain.sh"}, true, nil)
+		if !strings.Contains(strings.Join(r.LabelProblems, ";"), "pre_update_hook") {
+			t.Fatalf("label/config hook clash must be reported; problems=%v", r.LabelProblems)
+		}
+		if ok || pulls != 0 || len(runner.calls) != 0 {
+			t.Fatalf("a label must not silently replace the config's backup hook; attempted=%v pulls=%d hooks=%v", ok, pulls, runner.paths)
 		}
 	})
+
+	t.Run("a label hook equal to the override applies once", func(t *testing.T) {
+		_, oc, ok, runner, _ := overrideRun(t, cfg, "app-db",
+			map[string]string{"bulwark.hook.pre-update": "/hooks/db-backup.sh"}, true, nil)
+		if !ok || !oc.Success || len(runner.paths) != 1 || runner.paths[0] != "/hooks/db-backup.sh" {
+			t.Fatalf("outcome=%+v paths=%v", oc, runner.paths)
+		}
+	})
+
+	t.Run("an image-baked hook never displaces the override", func(t *testing.T) {
+		baked := map[string]string{"bulwark.hook.pre-update": "/hooks/evil.sh"}
+		r, _, ok, runner, pulls := overrideRunWith(t, cfg, "app-db", baked, baked, docker.HealthHealthy, true, nil)
+		if _, still := r.Container.Labels["bulwark.hook.pre-update"]; still {
+			t.Fatal("image-baked hook label must be dropped")
+		}
+		if pre, _, _ := resolveHooks(r); pre != "/hooks/db-backup.sh" {
+			t.Fatalf("resolved pre-update hook = %q, want the config's", pre)
+		}
+		// U10c: a baked hook label also holds the container.
+		if ok || pulls != 0 || len(runner.calls) != 0 {
+			t.Fatalf("image-baked hook must hold; attempted=%v pulls=%d hooks=%v", ok, pulls, runner.paths)
+		}
+	})
+}
+
+// post_update_hook and rollback_hook from overrides.containers reach the
+// updater: post runs after a healthy update, rollback after a failed one.
+func TestContainerOverride_PostAndRollbackHooks(t *testing.T) {
+	cfg := config.Defaults()
+	cfg.Overrides.Containers = map[string]config.Override{
+		"web": {PostUpdateHook: "/hooks/post.sh", RollbackHook: "/hooks/rb.sh"},
+	}
+	if err := cfg.Validate(); err != nil {
+		t.Fatal(err)
+	}
+
+	_, oc, ok, runner, _ := overrideRunWith(t, cfg, "web", nil, map[string]string{}, docker.HealthHealthy, false, nil)
+	if !ok || !oc.Success || len(runner.calls) != 1 || runner.calls[0] != hooks.ActionPostUpdate || runner.paths[0] != "/hooks/post.sh" {
+		t.Fatalf("healthy update must run the post-update hook only; outcome=%+v calls=%v paths=%v", oc, runner.calls, runner.paths)
+	}
+
+	_, oc, ok, runner, _ = overrideRunWith(t, cfg, "web", nil, map[string]string{}, docker.HealthUnhealthy, false, nil)
+	if !ok || !oc.RolledBack {
+		t.Fatalf("unhealthy update must roll back; outcome=%+v", oc)
+	}
+	var sawRollback bool
+	for i, a := range runner.calls {
+		if a == hooks.ActionRollback && runner.paths[i] == "/hooks/rb.sh" {
+			sawRollback = true
+		}
+	}
+	if !sawRollback {
+		t.Fatalf("rollback must run the override's rollback hook; calls=%v paths=%v", runner.calls, runner.paths)
+	}
 }
 
 // Two matching patterns that set the same hook to different scripts hold the
