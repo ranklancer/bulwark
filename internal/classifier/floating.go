@@ -2,6 +2,7 @@ package classifier
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 
@@ -23,15 +24,16 @@ type VersionEvidence struct {
 }
 
 // IsFloatingTag reports whether tag is NOT patch-precise: the same tag can
-// legitimately move to a different upstream version. A tag that parses as a
-// full major.minor.patch version (optionally with a pre-release or -lsN
-// suffix) is precise; everything else ("16", "16.3", "stable", "lts",
-// "3.19-alpine", "latest") floats. "latest" has its own policy row and never
-// reaches the floating-tag check, but it is still reported as floating here so
-// callers that gather evidence do not have to special-case it.
-//
-// A precise-looking tag whose suffix carries a moving word ("1.2.3-stable",
-// "8.0.0-edge") also floats: the word says the publisher moves it.
+// legitimately move to a different upstream version. A tag is precise only
+// when it parses as a full major.minor.patch version whose suffix, if any,
+// is made solely of recognised pre-release tokens (numbers, and rc, alpha,
+// beta, pre with an optional number) or a LinuxServer.io -lsN marker.
+// Everything else floats: "16", "16.3", "stable", "lts", "3.19-alpine",
+// "1.2.3-stable", "1.2.3-alpine", "1.2.3-foo". An unrecognised suffix word
+// is not proof of a fixed version, so it fails closed. "latest" has its own
+// policy row and never reaches the floating-tag check, but it is still
+// reported as floating here so callers that gather evidence do not have to
+// special-case it.
 func IsFloatingTag(tag string) bool {
 	if tag == "" {
 		return false // digest-pinned: nothing can float
@@ -43,24 +45,15 @@ func IsFloatingTag(tag string) bool {
 	for _, tok := range strings.FieldsFunc(strings.ToLower(v.Prerelease+"."+v.Build), func(r rune) bool {
 		return r == '-' || r == '.' || r == '_' || r == '+'
 	}) {
-		for _, w := range movingWords {
-			if strings.Contains(tok, w) {
-				return true
-			}
+		if !preciseSuffixRE.MatchString(tok) {
+			return true
 		}
 	}
 	return false
 }
 
-// movingWords are tag words that publishers use for a reference they move
-// from release to release. A suffix token containing one ("stable1",
-// "nightly2024", "unstable") makes the tag float. This is a denylist: an
-// unlisted moving word still reads as precise (see the rationale note).
-var movingWords = []string{
-	"latest", "stable", "edge", "nightly", "lts", "main", "master", "develop",
-	"dev", "current", "rolling", "snapshot", "canary", "next", "testing",
-	"preview", "insider", "head", "trunk",
-}
+// preciseSuffixRE matches the suffix tokens that keep a version tag precise.
+var preciseSuffixRE = regexp.MustCompile(`^(\d+|(rc|alpha|beta|pre)\d*)$`)
 
 // labelVersion is a loosely parsed version label: one or more dot-separated
 // numeric components and whatever follows them.

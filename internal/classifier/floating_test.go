@@ -91,6 +91,8 @@ func TestClassifyFloating_Table(t *testing.T) {
 		{"three-part patch under two-part tag", "3.19", "3.19.1", "3.19.2", types.RiskSafe, types.ChangePatch},
 		{"moving-word precise tag rebuild", "1.2.3-stable", "1.2.3", "1.2.3", types.RiskSafe, types.ChangeDigest},
 		{"moving-word precise tag moved", "1.2.3-stable", "1.2.3", "1.2.4", types.RiskReview, types.ChangeDigest},
+		{"unknown suffix rebuild proven", "1.2.3-foo", "1.2.3", "1.2.3", types.RiskSafe, types.ChangeDigest},
+		{"unknown suffix moved", "1.2.3-foo", "1.2.3", "1.2.4", types.RiskReview, types.ChangeDigest},
 		{"three-part minor under major tag", "20", "20.11.1", "20.12.0", types.RiskReview, types.ChangeDigest},
 		{"major jump under stable", "stable", "29.0.9", "30.0.0", types.RiskReview, types.ChangeDigest},
 		{"single component bump", "latest-major", "30", "31", types.RiskReview, types.ChangeDigest},
@@ -188,7 +190,11 @@ func TestIsFloatingTag(t *testing.T) {
 		"1.2.3":          false,
 		"v1.2.3":         false,
 		"1.2.3-ls45":     false,
-		"1.2.3-alpine":   false,
+		"1.2.3-alpine":   true,
+		"1.2.3-foo":      true,
+		"1.2.3-rc1":      false,
+		"1.2.3-beta.2":   false,
+		"1.2.3+20240101": false,
 		"1.2.3-stable":   true,
 		"8.0.0-edge":     true,
 		"2.0.0+nightly":  true,
@@ -224,5 +230,21 @@ func TestParseLabelVersion(t *testing.T) {
 	lv, ok = parseLabelVersion("1.2.")
 	if !ok || len(lv.parts) != 2 || lv.suffix != "." || lv.lsio {
 		t.Errorf("parseLabelVersion trailing dot: %+v ok=%v", lv, ok)
+	}
+}
+
+// An unrecognised tag suffix is not proof of a fixed version: without
+// evidence a digest change on "1.2.3-foo" is REVIEW.
+func TestClassifyFloating_UnknownSuffixWithoutEvidenceIsReview(t *testing.T) {
+	c := New(DefaultConfig())
+	for _, tag := range []string{"1.2.3-foo", "1.2.3-alpine", "1.2.3-SNAPSHOT"} {
+		got := classifyFloating(t, c, "registry.example.com/app", tag, nil, nil)
+		if got.Level != types.RiskReview {
+			t.Errorf("%s: Level = %v, want REVIEW", tag, got.Level)
+		}
+	}
+	got := classifyFloating(t, c, "registry.example.com/app", "1.2.3-rc1", nil, nil)
+	if got.Level != types.RiskSafe {
+		t.Errorf("1.2.3-rc1: Level = %v, want SAFE (precise pre-release rebuild)", got.Level)
 	}
 }
