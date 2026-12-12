@@ -2,11 +2,16 @@ package detect
 
 import (
 	"bufio"
+	"bytes"
+	"context"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"sort"
 	"strings"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/snapshot"
 )
 
 // Mount represents one line from /proc/mounts in the form Bulwark cares
@@ -19,25 +24,71 @@ type Mount struct {
 	FSType     string
 }
 
-// MountTable holds the deduplicated zfs + btrfs mounts the daemon has
-// discovered. The list is sorted by MountPoint length descending so
-// FindContaining picks the deepest match (closest to the operator's
-// bind path) on the first hit.
+// MountTable holds the zfs + btrfs mounts the daemon has discovered,
+// keyed by HOST path. Docker reports bind sources as host paths, so the
+// table must speak host paths too, even when bulwark runs in a
+// container with its own mount namespace:
+//
+//   - ZFS entries come from `zfs list -o name,mountpoint,mounted`. The
+//     mountpoint property is the dataset's host mount path (altroot
+//     included, as on TrueNAS's /mnt) whatever namespace asks, so this
+//     is the host's table for ZFS. bulwark's own /proc/mounts is used
+//     for ZFS only when the zfs tool cannot be run.
+//   - Btrfs entries come from /proc/mounts. They are host paths when
+//     bulwark runs on the host, or when the host path is bound into the
+//     bulwark container at the same path.
+//
+// The list is sorted by MountPoint length descending so FindContaining
+// picks the deepest match (closest to the operator's bind path) on the
+// first hit.
 type MountTable struct {
 	all []Mount
+	// stat reports (device, inode) for a path; used to find a Btrfs
+	// subvolume root. Defaults to statDevIno.
+	stat func(path string) (dev, ino uint64, err error)
 }
 
-// LoadMountTable parses /proc/mounts from the live host filesystem.
+// zfsListTimeout bounds the startup `zfs list`; a hung zfs tool must not
+// hang daemon start.
+const zfsListTimeout = 30 * time.Second
+
+// LoadMountTable builds the host mount table: ZFS from the zfs tool when
+// it runs, Btrfs (and ZFS as a fallback) from /proc/mounts.
 func LoadMountTable() (*MountTable, error) {
-	return loadMountTableFromFS(os.DirFS("/"))
+	ctx, cancel := context.WithTimeout(context.Background(), zfsListTimeout)
+	defer cancel()
+	return loadMountTable(ctx, os.DirFS("/"), snapshot.ExecRunner{})
+}
+
+func loadMountTable(ctx context.Context, probeFS fs.FS, r snapshot.Runner) (*MountTable, error) {
+	tbl, err := loadMountTableFromFS(probeFS)
+	if err != nil || r == nil || !r.Available(ctx, "zfs") {
+		return tbl, err
+	}
+	zfsMounts, ok := listZFSMounts(ctx, r)
+	if !ok {
+		return tbl, nil
+	}
+	// The zfs tool answered: its host mountpoints replace whatever ZFS
+	// rows bulwark's own namespace showed.
+	merged := make([]Mount, 0, len(tbl.all)+len(zfsMounts))
+	for _, m := range tbl.all {
+		if m.FSType != "zfs" {
+			merged = append(merged, m)
+		}
+	}
+	merged = append(merged, zfsMounts...)
+	sortDeepestFirst(merged)
+	tbl.all = merged
+	return tbl, nil
 }
 
 func loadMountTableFromFS(probeFS fs.FS) (*MountTable, error) {
 	f, err := probeFS.Open("proc/mounts")
 	if err != nil {
 		// No /proc/mounts (containers without /proc bind, BSDs, etc.):
-		// return an empty table — callers fall back to "no inference"
-		// rather than failing the scan/apply.
+		// return an empty table; auto-inference then misses and the
+		// updater refuses the update rather than skip the snapshot.
 		return &MountTable{}, nil
 	}
 	defer f.Close()
@@ -56,19 +107,50 @@ func loadMountTableFromFS(probeFS fs.FS) (*MountTable, error) {
 			continue
 		}
 		// Decode space → \040 escapes (mount paths can contain spaces).
-		mp := unescapeMount(fields[1])
 		mounts = append(mounts, Mount{
 			Source:     unescapeMount(fields[0]),
-			MountPoint: mp,
+			MountPoint: unescapeMount(fields[1]),
 			FSType:     fstype,
 		})
 	}
 	// Deepest mount point first so FindContaining's linear scan hits
 	// the most specific match before any parent.
+	sortDeepestFirst(mounts)
+	return &MountTable{all: mounts}, nil
+}
+
+// listZFSMounts returns every mounted ZFS filesystem with a real
+// mountpoint ("legacy", "none" and "-" are skipped; legacy mounts still
+// appear through /proc/mounts only if the zfs tool is absent).
+func listZFSMounts(ctx context.Context, r snapshot.Runner) ([]Mount, bool) {
+	out, err := r.Run(ctx, "zfs", "list", "-H", "-t", "filesystem", "-o", "name,mountpoint,mounted")
+	if err != nil {
+		return nil, false
+	}
+	var mounts []Mount
+	sc := bufio.NewScanner(bytes.NewReader(out))
+	for sc.Scan() {
+		// -H separates fields with a single tab; mountpoints may hold spaces.
+		fields := strings.Split(sc.Text(), "\t")
+		if len(fields) != 3 || fields[2] != "yes" {
+			continue
+		}
+		mp := fields[1]
+		if !strings.HasPrefix(mp, "/") {
+			continue
+		}
+		mounts = append(mounts, Mount{Source: fields[0], MountPoint: filepath.Clean(mp), FSType: "zfs"})
+	}
+	if sc.Err() != nil {
+		return nil, false
+	}
+	return mounts, true
+}
+
+func sortDeepestFirst(mounts []Mount) {
 	sort.SliceStable(mounts, func(i, j int) bool {
 		return len(mounts[i].MountPoint) > len(mounts[j].MountPoint)
 	})
-	return &MountTable{all: mounts}, nil
 }
 
 // FindContaining returns the deepest known snapshot-capable mount that
@@ -106,28 +188,56 @@ func pathContains(parent, candidate string) bool {
 }
 
 // InferSnapshotTarget translates a Mount + host bind path into the
-// argument the snapshot backend wants. For ZFS that's the dataset
-// name with any sub-path appended via dataset semantics; for Btrfs
-// that's the host path itself (the existing btrfs backend takes a
-// path, not a subvolume identifier).
-//
-// Returns empty string when the mount's filesystem isn't supported.
-func InferSnapshotTarget(m Mount, hostPath string) string {
+// argument the snapshot backend wants: for ZFS the dataset name, for
+// Btrfs the path of the subvolume that contains hostPath (the btrfs
+// backend snapshots a subvolume, so a plain directory inside one would
+// fail). Returns "" when the target cannot be determined.
+func (t *MountTable) InferSnapshotTarget(m Mount, hostPath string) string {
 	clean := filepath.Clean(hostPath)
 	switch m.FSType {
 	case "zfs":
-		// /proc/mounts shows the dataset name in field 0 (e.g.
-		// "tank/data"). For any descendant path inside that mount,
-		// we want the same dataset — the ZFS backend snapshots the
-		// dataset and its descendants atomically.
+		// The ZFS backend snapshots the whole dataset (not its children),
+		// so every path inside the mount maps to the same dataset.
 		return m.Source
 	case "btrfs":
-		// The btrfs backend's existing contract: pass the filesystem
-		// path. The deepest matching mount.MountPoint is the
-		// subvolume root that contains hostPath.
-		return clean
+		stat := statDevIno
+		if t != nil && t.stat != nil {
+			stat = t.stat
+		}
+		return btrfsSubvolumeRoot(stat, m.MountPoint, clean)
 	}
 	return ""
+}
+
+// btrfsFirstFreeObjectID is the inode number of every Btrfs subvolume's
+// root directory (BTRFS_FIRST_FREE_OBJECTID, documented in btrfs-progs'
+// subvolume introduction).
+const btrfsFirstFreeObjectID = 256
+
+// btrfsSubvolumeRoot walks up from path while the parent is on the same
+// device: each Btrfs subvolume has its own anonymous st_dev, so the
+// topmost directory sharing path's device (bounded by the mount point)
+// is the subvolume root. The result must also carry inode 256; anything
+// else, or any stat failure (for example a host path not visible inside
+// bulwark's container), yields "".
+func btrfsSubvolumeRoot(stat func(string) (uint64, uint64, error), mountPoint, path string) string {
+	dev, ino, err := stat(path)
+	if err != nil {
+		return ""
+	}
+	cur := path
+	for cur != mountPoint && cur != "/" {
+		parent := filepath.Dir(cur)
+		pdev, pino, err := stat(parent)
+		if err != nil || pdev != dev {
+			break
+		}
+		cur, ino = parent, pino
+	}
+	if ino != btrfsFirstFreeObjectID {
+		return ""
+	}
+	return cur
 }
 
 // unescapeMount decodes /proc/mounts's octal-escape sequences. The
@@ -163,4 +273,12 @@ func unescapeMount(s string) string {
 		b.WriteByte(s[i])
 	}
 	return b.String()
+}
+
+// NewMountTable builds a table from explicit mounts. Used by callers'
+// tests; production code calls LoadMountTable.
+func NewMountTable(mounts []Mount) *MountTable {
+	all := append([]Mount(nil), mounts...)
+	sortDeepestFirst(all)
+	return &MountTable{all: all}
 }

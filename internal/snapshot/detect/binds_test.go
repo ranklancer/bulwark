@@ -73,6 +73,8 @@ func TestInferTargetFromBinds_Btrfs(t *testing.T) {
 		)},
 	}
 	tbl, _ := loadMountTableFromFS(probe)
+	// /mnt/btrfs/sonarr is its own subvolume (own st_dev, root inode 256).
+	tbl.stat = fakeStat{"/mnt/btrfs": {40, 256}, "/mnt/btrfs/sonarr": {41, 256}}.stat
 	target, ok := InferTargetFromBinds([]BindMount{
 		{Source: "/mnt/btrfs/sonarr", Destination: "/config"},
 	}, tbl)

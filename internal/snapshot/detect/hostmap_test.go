@@ -1,0 +1,197 @@
+package detect
+
+import (
+	"context"
+	"encoding/json"
+	"errors"
+	"runtime"
+	"strings"
+	"testing"
+	"testing/fstest"
+
+	"github.com/ranklancer/bulwark/internal/snapshot"
+)
+
+const zfsListCmd = "zfs list -H -t filesystem -o name,mountpoint,mounted"
+
+// fakeStat models a Btrfs tree: each path maps to (dev, ino).
+type fakeStat map[string][2]uint64
+
+func (f fakeStat) stat(p string) (uint64, uint64, error) {
+	v, ok := f[p]
+	if !ok {
+		return 0, 0, errors.New("no such file")
+	}
+	return v[0], v[1], nil
+}
+
+// TestLoadMountTable_ZFSFromToolUsesHostMountpoints: inside a container
+// bulwark's /proc/mounts shows container paths; the zfs tool reports the
+// host mountpoint, which is what Docker's bind sources use.
+func TestLoadMountTable_ZFSFromToolUsesHostMountpoints(t *testing.T) {
+	probe := fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte(
+		"tank/apps /data zfs rw 0 0\n" +
+			"/dev/sdc /mnt/btrfs btrfs rw 0 0\n")}}
+	r := snapshot.NewFakeRunner()
+	r.On(zfsListCmd, []byte(
+		"tank\t/mnt/tank\tyes\n"+
+			"tank/apps\t/mnt/tank/apps\tyes\n"+
+			"tank/apps/my app\t/mnt/tank/apps/my app\tyes\n"+
+			"tank/legacy\tlegacy\tyes\n"+
+			"tank/off\t/mnt/tank/off\tno\n"), nil)
+	tbl, err := loadMountTable(context.Background(), probe, r)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if m, ok := tbl.FindContaining("/mnt/tank/apps/sonarr/config"); !ok || m.Source != "tank/apps" {
+		t.Fatalf("host path -> %+v ok=%v, want tank/apps", m, ok)
+	}
+	if m, ok := tbl.FindContaining("/mnt/tank/apps/my app/x"); !ok || m.Source != "tank/apps/my app" {
+		t.Fatalf("path with space -> %+v ok=%v", m, ok)
+	}
+	if _, ok := tbl.FindContaining("/data/sonarr"); ok {
+		t.Error("container-namespace zfs row must be replaced by the tool's host rows")
+	}
+	if _, ok := tbl.FindContaining("/mnt/tank/off/x"); !ok {
+		// unmounted child falls back to its mounted parent tank -> fine
+		t.Error("expected parent dataset match for unmounted child path")
+	}
+	if m, ok := tbl.FindContaining("/mnt/btrfs/x"); !ok || m.FSType != "btrfs" {
+		t.Error("btrfs rows from /proc/mounts must be kept")
+	}
+}
+
+func TestLoadMountTable_ZFSToolFailureFallsBackToProcMounts(t *testing.T) {
+	probe := fstest.MapFS{"proc/mounts": &fstest.MapFile{Data: []byte("tank/data /mnt/data zfs rw 0 0\n")}}
+	for name, setup := range map[string]func(*snapshot.FakeRunner){
+		"tool missing": func(r *snapshot.FakeRunner) { r.SetAvailable("zfs", false) },
+		"tool errors":  func(r *snapshot.FakeRunner) { r.On(zfsListCmd, nil, errors.New("no /dev/zfs")) },
+	} {
+		t.Run(name, func(t *testing.T) {
+			r := snapshot.NewFakeRunner()
+			setup(r)
+			tbl, _ := loadMountTable(context.Background(), probe, r)
+			if m, ok := tbl.FindContaining("/mnt/data/x"); !ok || m.Source != "tank/data" {
+				t.Fatalf("fallback lost /proc/mounts row: %+v %v", m, ok)
+			}
+		})
+	}
+}
+
+// TestBtrfs_BindInsideSubvolumeResolvesToSubvolumeRoot: /mnt/pool is the
+// mounted top subvolume (dev 40); /mnt/pool/apps/sonarr is a nested
+// subvolume (dev 41, root inode 256); the bind is a plain directory
+// inside it. The target must be the subvolume root, not the bind path.
+func TestBtrfs_BindInsideSubvolumeResolvesToSubvolumeRoot(t *testing.T) {
+	fs := fakeStat{
+		"/mnt/pool":                     {40, 256},
+		"/mnt/pool/apps":                {40, 300},
+		"/mnt/pool/apps/sonarr":         {41, 256},
+		"/mnt/pool/apps/sonarr/config":  {41, 260},
+		"/mnt/pool/apps/sonarr/config2": {41, 261},
+		"/mnt/pool/plain":               {40, 400},
+		"/mnt/pool/plain/dir":           {40, 401},
+	}
+	tbl := &MountTable{all: []Mount{{Source: "/dev/sdb", MountPoint: "/mnt/pool", FSType: "btrfs"}}, stat: fs.stat}
+	got, ok := InferTargetFromBinds([]BindMount{{Source: "/mnt/pool/apps/sonarr/config", Destination: "/config"}}, tbl)
+	if !ok || got != "/mnt/pool/apps/sonarr" {
+		t.Fatalf("target = %q ok=%v, want /mnt/pool/apps/sonarr", got, ok)
+	}
+	// A plain directory in the mounted top subvolume resolves to the mount point.
+	if got, _ := InferTargetFromBinds([]BindMount{{Source: "/mnt/pool/plain/dir"}}, tbl); got != "/mnt/pool" {
+		t.Errorf("plain dir target = %q, want /mnt/pool", got)
+	}
+	// Not visible (e.g. host path not bound into bulwark): miss, no guess.
+	if got, ok := InferTargetFromBinds([]BindMount{{Source: "/mnt/pool/hidden"}}, tbl); ok {
+		t.Errorf("invisible path resolved to %q; want miss", got)
+	}
+}
+
+func TestBtrfs_RootWithoutSubvolumeInodeMisses(t *testing.T) {
+	fs := fakeStat{"/mnt/b": {40, 300}, "/mnt/b/x": {40, 301}}
+	tbl := &MountTable{all: []Mount{{Source: "/dev/sdb", MountPoint: "/mnt/b", FSType: "btrfs"}}, stat: fs.stat}
+	if got, ok := InferTargetFromBinds([]BindMount{{Source: "/mnt/b/x"}}, tbl); ok {
+		t.Fatalf("got %q; a root without inode 256 is not a subvolume", got)
+	}
+}
+
+func TestParseHostConfigBinds_IncludesBindTypeMounts(t *testing.T) {
+	raw := json.RawMessage(`{"Binds":["/srv/a:/a"],"Mounts":[
+		{"Type":"bind","Source":"/srv/b","Target":"/b"},
+		{"Type":"volume","Source":"vol","Target":"/v"},
+		{"Type":"tmpfs","Target":"/t"}]}`)
+	got, err := ParseHostConfigBinds(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	want := []BindMount{{"/srv/a", "/a"}, {"/srv/b", "/b"}}
+	if len(got) != len(want) || got[0] != want[0] || got[1] != want[1] {
+		t.Fatalf("got %+v, want %+v", got, want)
+	}
+}
+
+func zfsTable() *MountTable {
+	return &MountTable{all: []Mount{
+		{Source: "tank/apps/db", MountPoint: "/mnt/tank/apps/db", FSType: "zfs"},
+		{Source: "tank/apps", MountPoint: "/mnt/tank/apps", FSType: "zfs"},
+	}}
+}
+
+// TestResolveTarget_SharedDatasetRefuses: two containers binding into the
+// same dataset; auto-infer for either must refuse.
+func TestResolveTarget_SharedDatasetRefuses(t *testing.T) {
+	self := []BindMount{{Source: "/mnt/tank/apps/sonarr", Destination: "/config"}}
+	others := map[string][]BindMount{
+		"radarr": {{Source: "/mnt/tank/apps/radarr", Destination: "/config"}},
+		"db":     {{Source: "/mnt/tank/apps/db/data", Destination: "/var/lib/db"}},
+	}
+	_, err := ResolveTarget(self, others, zfsTable())
+	if !errors.Is(err, ErrSharedTarget) {
+		t.Fatalf("err = %v, want ErrSharedTarget", err)
+	}
+	if !strings.Contains(err.Error(), "radarr") || strings.Contains(err.Error(), "db,") {
+		t.Errorf("error should name only radarr: %v", err)
+	}
+}
+
+func TestResolveTarget_ExclusiveDatasetOK(t *testing.T) {
+	self := []BindMount{{Source: "/mnt/tank/apps/db/data"}}
+	others := map[string][]BindMount{
+		"radarr": {{Source: "/mnt/tank/apps/radarr"}}, // parent dataset: separate
+		"web":    {{Source: "/srv/www"}},              // not on a snapshot fs
+	}
+	got, err := ResolveTarget(self, others, zfsTable())
+	if err != nil || got != "tank/apps/db" {
+		t.Fatalf("got %q, %v; want tank/apps/db", got, err)
+	}
+}
+
+func TestResolveTarget_NoTarget(t *testing.T) {
+	_, err := ResolveTarget([]BindMount{{Source: "/srv/x"}}, nil, zfsTable())
+	if !errors.Is(err, ErrNoTarget) || !strings.Contains(err.Error(), "/srv/x") {
+		t.Fatalf("err = %v, want ErrNoTarget naming the bind", err)
+	}
+	if _, err := ResolveTarget(nil, nil, nil); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("nil table: err = %v", err)
+	}
+}
+
+// An unresolvable Btrfs path under the target counts as shared.
+func TestResolveTarget_BtrfsUnknownUnderTargetIsShared(t *testing.T) {
+	fs := fakeStat{"/mnt/pool": {40, 256}, "/mnt/pool/a": {40, 300}}
+	tbl := &MountTable{all: []Mount{{Source: "/dev/sdb", MountPoint: "/mnt/pool", FSType: "btrfs"}}, stat: fs.stat}
+	_, err := ResolveTarget([]BindMount{{Source: "/mnt/pool/a"}},
+		map[string][]BindMount{"other": {{Source: "/mnt/pool/not-visible"}}}, tbl)
+	if !errors.Is(err, ErrSharedTarget) {
+		t.Fatalf("err = %v, want ErrSharedTarget", err)
+	}
+}
+
+func TestStatDevIno(t *testing.T) {
+	if _, _, err := statDevIno(t.TempDir()); err != nil && runtime.GOOS == "linux" {
+		t.Fatalf("stat temp dir: %v", err)
+	}
+	if _, _, err := statDevIno("/nonexistent/bulwark/path"); err == nil {
+		t.Fatal("want error for a missing path")
+	}
+}

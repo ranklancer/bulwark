@@ -2,6 +2,10 @@ package detect
 
 import (
 	"encoding/json"
+	"errors"
+	"fmt"
+	"path/filepath"
+	"sort"
 	"strings"
 )
 
@@ -13,11 +17,12 @@ type BindMount struct {
 }
 
 // ParseHostConfigBinds extracts the bind mounts from a container's
-// raw HostConfig JSON blob. The format Docker uses is the same one
-// `docker inspect` shows under .HostConfig.Binds — a list of strings
-// like "/host/path:/container/path[:options]". Volume references (no
-// leading slash) are filtered out: they're managed by Docker, not by
-// the host filesystem Bulwark can snapshot.
+// raw HostConfig JSON blob: the .HostConfig.Binds strings
+// ("/host/path:/container/path[:options]") and the .HostConfig.Mounts
+// entries of type "bind" (the long `--mount` / Compose syntax, which
+// never appears in Binds). Volume references (no leading slash, or a
+// Mounts type other than bind) are filtered out: they're managed by
+// Docker, not by the host filesystem Bulwark can snapshot.
 //
 // A nil or empty rawHostConfig returns nil, no error — the caller's
 // "no binds means no auto-target" fallback handles this naturally.
@@ -26,7 +31,12 @@ func ParseHostConfigBinds(rawHostConfig json.RawMessage) ([]BindMount, error) {
 		return nil, nil
 	}
 	var hc struct {
-		Binds []string `json:"Binds"`
+		Binds  []string `json:"Binds"`
+		Mounts []struct {
+			Type   string `json:"Type"`
+			Source string `json:"Source"`
+			Target string `json:"Target"`
+		} `json:"Mounts"`
 	}
 	if err := json.Unmarshal(rawHostConfig, &hc); err != nil {
 		return nil, err
@@ -38,6 +48,12 @@ func ParseHostConfigBinds(rawHostConfig json.RawMessage) ([]BindMount, error) {
 			continue
 		}
 		out = append(out, bm)
+	}
+	for _, m := range hc.Mounts {
+		if m.Type != "bind" || !strings.HasPrefix(m.Source, "/") || m.Target == "" {
+			continue
+		}
+		out = append(out, BindMount{Source: m.Source, Destination: m.Target})
 	}
 	return out, nil
 }
@@ -93,10 +109,68 @@ func InferTargetFromBinds(binds []BindMount, tbl *MountTable) (target string, ok
 		if !found {
 			continue
 		}
-		t := InferSnapshotTarget(m, b.Source)
+		t := tbl.InferSnapshotTarget(m, b.Source)
 		if t != "" {
 			return t, true
 		}
 	}
 	return "", false
+}
+
+// ErrNoTarget means none of the container's bind mounts lives on a
+// filesystem bulwark can snapshot (or the host path could not be mapped).
+var ErrNoTarget = errors.New("no bind mount on a snapshot-capable filesystem")
+
+// ErrSharedTarget means another running container binds into the
+// inferred snapshot target. Restoring that snapshot would revert the
+// other container's data underneath it, so auto-inference refuses.
+var ErrSharedTarget = errors.New("snapshot target is shared with another running container")
+
+// ResolveTarget infers the snapshot target for a container from its own
+// bind mounts and refuses when any container in others (name -> binds;
+// the caller passes the other running containers, not this one) has a
+// bind that resolves to the same target. Fail-closed: callers must not
+// fall back to "no snapshot" on error.
+func ResolveTarget(self []BindMount, others map[string][]BindMount, tbl *MountTable) (string, error) {
+	target, ok := InferTargetFromBinds(self, tbl)
+	if !ok {
+		srcs := make([]string, 0, len(self))
+		for _, b := range self {
+			srcs = append(srcs, b.Source)
+		}
+		return "", fmt.Errorf("%w (bind sources: %s)", ErrNoTarget, strings.Join(srcs, ", "))
+	}
+	names := make([]string, 0, len(others))
+	for n := range others {
+		names = append(names, n)
+	}
+	sort.Strings(names)
+	var sharers []string
+	for _, n := range names {
+		for _, b := range others[n] {
+			if sharesTarget(tbl, b.Source, target) {
+				sharers = append(sharers, n)
+				break
+			}
+		}
+	}
+	if len(sharers) > 0 {
+		return "", fmt.Errorf("%w: %s is also used by %s", ErrSharedTarget, target, strings.Join(sharers, ", "))
+	}
+	return target, nil
+}
+
+// sharesTarget reports whether a bind source resolves to target. A Btrfs
+// source whose subvolume cannot be determined counts as shared when it
+// lies under target: unknown is treated as unsafe.
+func sharesTarget(tbl *MountTable, source, target string) bool {
+	m, found := tbl.FindContaining(source)
+	if !found {
+		return false
+	}
+	got := tbl.InferSnapshotTarget(m, source)
+	if got == target {
+		return true
+	}
+	return got == "" && m.FSType == "btrfs" && pathContains(target, filepath.Clean(source))
 }
