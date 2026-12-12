@@ -261,6 +261,7 @@ func TestNewCreateConfig_FailsClosed(t *testing.T) {
 		{"bad HostConfig.Mounts field", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Mounts":[{"Type":1}]}`), Mounts: json.RawMessage(`[{"Type":"volume","Name":"v","Destination":"/v","RW":true}]`)}, img, "HostConfig.Mounts Type"},
 		{"source-less bind with no volume", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Binds":["/data"]}`), Mounts: json.RawMessage(`[{"Type":"volume","Name":"v","Destination":"/v","RW":true}]`)}, img, "bind at /data has no source"},
 		{"source-less mount with no volume", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Mounts":[{"Type":"volume","Target":"/data"}]}`), Mounts: json.RawMessage(`[{"Type":"volume","Name":"v","Destination":"/v","RW":true}]`)}, img, "volume mount at /data has no source"},
+		{"source-less bind, no mounts at all", &ContainerInspect{Config: good, HostConfig: json.RawMessage(`{"Binds":["/data"]}`)}, img, "bind at /data has no source"},
 		{"unnamed volume", &ContainerInspect{Config: good, Mounts: json.RawMessage(`[{"Type":"volume","Destination":"/data"}]`)}, img, "has no name"},
 	}
 	for _, tc := range cases {
@@ -356,14 +357,24 @@ func TestNewCreateConfig_FillsSourcelessDeclaredVolumes(t *testing.T) {
 	}
 }
 
-func TestNewCreateConfig_ExplicitEmptyEntrypointKept(t *testing.T) {
-	insp := &ContainerInspect{Config: json.RawMessage(`{"Entrypoint":[],"Cmd":["x"]}`)}
-	c, _ := buildCfg(t, insp, `{"Cmd":["x"]}`)
-	if string(c["Entrypoint"]) != "[]" {
-		t.Errorf("Entrypoint = %s, want explicit []", c["Entrypoint"])
+// `docker run --entrypoint ""` on an image with an ENTRYPOINT is reported by
+// inspect as Entrypoint null. Recreating with null would inherit the image's
+// entrypoint again, so the clear must be re-sent as [""].
+func TestNewCreateConfig_ClearedEntrypointStaysCleared(t *testing.T) {
+	for _, ep := range []string{``, `"Entrypoint":null,`, `"Entrypoint":[],`} {
+		insp := &ContainerInspect{Config: json.RawMessage(`{` + ep + `"Cmd":["sleep","3600"]}`)}
+		c, _ := buildCfg(t, insp, `{"Entrypoint":["sh","-c"],"Cmd":["x"]}`)
+		if string(c["Entrypoint"]) != `[""]` {
+			t.Errorf("%s Entrypoint = %s, want [\"\"]", ep, c["Entrypoint"])
+		}
+		if got := decode[[]string](t, c["Cmd"]); !reflect.DeepEqual(got, []string{"sleep", "3600"}) {
+			t.Errorf("%s Cmd = %v", ep, got)
+		}
 	}
-	if _, ok := c["Cmd"]; !ok {
-		t.Error("Cmd dropped although Entrypoint is user-set")
+	// Neither side has an entrypoint: nothing to clear.
+	c, _ := buildCfg(t, &ContainerInspect{Config: json.RawMessage(`{"Entrypoint":null,"Cmd":["x"]}`)}, `{"Cmd":["x"]}`)
+	if _, ok := c["Entrypoint"]; ok {
+		t.Errorf("Entrypoint = %s, want absent", c["Entrypoint"])
 	}
 }
 

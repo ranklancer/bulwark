@@ -354,15 +354,20 @@ func subtractImageDefaults(cfg, img, hostCfg map[string]json.RawMessage) error {
 	// Entrypoint and Cmd: the daemon only inherits the image's Cmd when
 	// the create request sets no Entrypoint, so Cmd is a default only
 	// when Entrypoint is (Watchtower's rule).
-	// An explicit empty Entrypoint ([]) tells the daemon not to inherit
-	// one, so it is a user setting even when the old image had none.
-	if string(cfg["Entrypoint"]) != "[]" && jsonEqual(cfg["Entrypoint"], img["Entrypoint"]) {
+	switch {
+	case jsonEqual(cfg["Entrypoint"], img["Entrypoint"]):
 		delete(cfg, "Entrypoint")
 		if jsonEqual(cfg["Cmd"], img["Cmd"]) {
 			delete(cfg, "Cmd")
 			// The daemon inherits ArgsEscaped together with Cmd.
 			delete(cfg, "ArgsEscaped")
 		}
+	case jsonEqual(cfg["Entrypoint"], nil):
+		// No Entrypoint although the old image has one: the user cleared
+		// it (`--entrypoint ""`), and inspect reports that as null. Sending
+		// null would make the daemon inherit the new image's entrypoint, so
+		// send the same [""] the CLI sends to clear it again.
+		cfg["Entrypoint"] = json.RawMessage(`[""]`)
 	}
 
 	if err := subtractEnv(cfg, img); err != nil {
@@ -602,9 +607,6 @@ func reattachVolumes(orig, mountsRaw json.RawMessage, hostCfg map[string]json.Ra
 	volumes, err := resolvedVolumes(mountsRaw)
 	if err != nil {
 		return nil, err
-	}
-	if len(volumes) == 0 {
-		return orig, nil
 	}
 	byTarget := make(map[string]resolvedVolume, len(volumes))
 	for _, v := range volumes {

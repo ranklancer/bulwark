@@ -5,6 +5,7 @@ package integration
 import (
 	"context"
 	"encoding/json"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -103,6 +104,8 @@ func TestRecreate_NewImageConfigAndAnonymousVolume(t *testing.T) {
 	})
 	waitForLog(t, id, "started v1")
 	oldVolume := dockerCLI(t, "inspect", "-f", `{{range .Mounts}}{{.Name}}{{end}}`, id)
+	// Reattached by name, the volume is no longer removed by `rm -v`.
+	t.Cleanup(func() { _, _ = exec.Command("docker", "volume", "rm", "-f", oldVolume).CombinedOutput() })
 	if got := dockerCLI(t, "exec", id, "cat", "/data/marker"); got != "written-by-v1" {
 		t.Fatalf("v1 marker = %q", got)
 	}
@@ -234,6 +237,7 @@ func TestRecreate_KeepsUserDeclaredConfig(t *testing.T) {
 	waitForLog(t, id, "user-entrypoint v1")
 	cacheVolume := dockerCLI(t, "inspect", "-f", `{{range .Mounts}}{{if eq .Destination "/cache"}}{{.Name}}{{end}}{{end}}`, id)
 	cacheMarker := dockerCLI(t, "exec", id, "cat", "/cache/marker")
+	t.Cleanup(func() { _, _ = exec.Command("docker", "volume", "rm", "-f", cacheVolume).CombinedOutput() })
 
 	u := &updater.Updater{
 		Docker:         docker.New(""),
@@ -302,6 +306,8 @@ func TestRecreate_SourcelessDeclaredVolume(t *testing.T) {
 		t.Fatalf("precondition: HostConfig.Mounts = %s, want a source-less volume at /data", got)
 	}
 	oldVolume := dockerCLI(t, "inspect", "-f", `{{range .Mounts}}{{.Name}}{{end}}`, id)
+	// Reattached by name, the volume is no longer removed by `rm -v`.
+	t.Cleanup(func() { _, _ = exec.Command("docker", "volume", "rm", "-f", oldVolume).CombinedOutput() })
 
 	u := &updater.Updater{
 		Docker:         docker.New(""),
@@ -321,5 +327,44 @@ func TestRecreate_SourcelessDeclaredVolume(t *testing.T) {
 	}
 	if got := dockerCLI(t, "exec", res.NewContainerID, "cat", "/data/marker"); got != "written-by-v1" {
 		t.Errorf("marker after update = %q, want written-by-v1", got)
+	}
+}
+
+// `--entrypoint ""` on an image with an ENTRYPOINT is reported by inspect as
+// Entrypoint null. The recreate must clear it again, or the new container
+// runs the image's entrypoint with the user's command and exits.
+func TestRecreate_ClearedEntrypointStaysCleared(t *testing.T) {
+	const name = "bulwark-it-recreate-entrypoint"
+	const dockerfile = "FROM busybox:1.36\nENTRYPOINT [\"false\"]\nLABEL rev=%s\n"
+	reg := localRegistry(t)
+	v1 := reg + "/bulwark-it/recreate-entrypoint:v1"
+	v2 := reg + "/bulwark-it/recreate-entrypoint:v2"
+	buildAndPush(t, v1, fmt.Sprintf(dockerfile, "1"))
+	buildAndPush(t, v2, fmt.Sprintf(dockerfile, "2"))
+	_, _ = exec.Command("docker", "rm", "-f", name).CombinedOutput()
+
+	id := dockerCLI(t, "run", "-d", "--name", name, "--entrypoint", "", v1, "sh", "-c", "echo cleared; exec sleep 3600")
+	t.Cleanup(func() {
+		_, _ = exec.Command("docker", "rm", "-f", name).CombinedOutput()
+		_, _ = exec.Command("docker", "rm", "-f", id).CombinedOutput()
+	})
+	waitForLog(t, id, "cleared")
+
+	u := &updater.Updater{
+		Docker:         docker.New(""),
+		StartupGrace:   2 * time.Second,
+		HealthInterval: 500 * time.Millisecond,
+		HealthTimeout:  10 * time.Second,
+		StopTimeoutSec: 2,
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
+	defer cancel()
+	res := u.ApplyWithOptions(ctx, id, v2, updater.ApplyOptions{})
+	if res.Err != nil || res.RolledBack {
+		t.Fatalf("apply: err=%v rolledBack=%v", res.Err, res.RolledBack)
+	}
+	waitForLog(t, res.NewContainerID, "cleared")
+	if got := dockerCLI(t, "inspect", "-f", "{{.State.Running}} {{.Config.Labels.rev}}", res.NewContainerID); got != "true 2" {
+		t.Errorf("new container state/rev = %q, want running on v2", got)
 	}
 }
