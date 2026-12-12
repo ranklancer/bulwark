@@ -132,6 +132,18 @@ func IsTrustLabel(k string) bool {
 	return false
 }
 
+// knownTrustLabel reports whether k is one of the trust labels bulwark
+// consumes (as opposed to an unknown key under a trust prefix).
+func knownTrustLabel(k string) bool {
+	switch strings.TrimPrefix(k, labelPrefix) {
+	case "enable", "verify.break-glass", "verify.break-glass-expires",
+		"hook.pre-update", "hook.post-update", "hook.rollback",
+		"snapshot.dataset", "snapshot.auto":
+		return true
+	}
+	return false
+}
+
 // RecordedLabels drops every non-empty trust label (IsTrustLabel) whose value
 // the operator has not recorded for this container, and reports the ones
 // whose absence must hold the container.
@@ -176,9 +188,17 @@ func RecordedLabels(labels, recorded map[string]string) LabelSource {
 		}
 		// The value is deliberately left out: it may come from an image
 		// and must not be echoed into a notification or a command line.
-		out.Problems = append(out.Problems, fmt.Sprintf(
-			"%s is not recorded as operator-set and is ignored; check its value (docker inspect) and record it with \"bulwark labels trust <container> %s=<value>\", or remove it",
-			k, k))
+		// So is the key, unless it is one bulwark knows: any
+		// bulwark.hook.* or bulwark.snapshot.* key is a trust label, and
+		// an unknown one may come from an image too.
+		if knownTrustLabel(k) {
+			out.Problems = append(out.Problems, fmt.Sprintf(
+				"%s is not recorded as operator-set and is ignored; check its value (docker inspect) and record it with \"bulwark labels trust --data-dir <dir> <container> %s=<value>\", or remove it",
+				k, k))
+		} else {
+			out.Problems = append(out.Problems, fmt.Sprintf(
+				"%q is not a recognized bulwark label and is not recorded as operator-set; remove it", k))
+		}
 	}
 	return out
 }

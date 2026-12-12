@@ -42,17 +42,23 @@ record.
 
 ## Recording labels
 
-Set the label in compose as before, check what the container actually carries,
-then record it:
+Set the label in compose as before, then record exactly the value you set:
 
 ```sh
-docker inspect --format '{{json .Config.Labels}}' sonarr
-bulwark labels trust --data-dir /data sonarr \
+docker exec bulwark bulwark labels trust --data-dir /data sonarr \
   bulwark.hook.pre-update=/hooks/sonarr-backup.sh
 ```
 
-In the containerised deployment, run it inside the bulwark container:
-`docker exec bulwark bulwark labels trust --data-dir /data <container> key=value ...`.
+Run `bulwark labels` as the daemon's own user, which `docker exec` into the
+bulwark container does. It refuses a data directory without the daemon's
+`config.key` (a mistyped `--data-dir`) and one whose key belongs to another
+user, because files it wrote as root would leave the daemon unable to read
+its store, and every trust label would then be ignored.
+
+Record only values you set yourself. `docker inspect` shows a container's
+labels merged with its image's own `LABEL`s; a value the image carries
+(`docker image inspect --format '{{json .Config.Labels}}' <image>`) is the
+publisher's, not yours, so do not record it.
 
 A break-glass is recorded with its expiry in one command (the reason without
 an expiry, a past expiry or one more than 30 days ahead is refused):
@@ -72,7 +78,10 @@ bulwark labels revoke --data-dir /data sonarr bulwark.hook.pre-update
 ```
 
 Records are kept by container name (as `docker ps` shows it), which Compose
-keeps across recreates. Recording and revoking are written to the audit log
+keeps across recreates. A record does not expire by itself (a break-glass
+still expires at its own timestamp): when you remove a trust label from a
+container, revoke its record too, or a later recreate that puts the same
+value back would be honoured. Recording and revoking are written to the audit log
 (`labels.trusted`, `labels.revoked`). The daemon re-reads the store at the
 start of every scan, so a record or revocation takes effect at the next scan
 without a restart. If the store cannot be read, that scan honours no trust
@@ -86,11 +95,13 @@ you record the label. bulwark does not offer to "trust everything that is
 there now", because a label inherited from an earlier image is exactly what
 this check exists to catch.
 
-1. Before or after upgrading, list the trust labels in use:
+1. Before or after upgrading, list the `bulwark.*` labels on every container,
+   stopped ones included (names are printed without Docker's leading `/`,
+   values quoted):
 
    ```sh
-   docker ps -q | xargs docker inspect --format \
-     '{{.Name}} {{range $k, $v := .Config.Labels}}{{if or (eq $k "bulwark.enable") (eq $k "bulwark.verify.break-glass") (eq $k "bulwark.verify.break-glass-expires") (eq $k "bulwark.snapshot.dataset") (eq $k "bulwark.snapshot.auto") (eq $k "bulwark.hook.pre-update") (eq $k "bulwark.hook.post-update") (eq $k "bulwark.hook.rollback")}}{{$k}}={{$v}} {{end}}{{end}}'
+   docker ps -aq | xargs docker inspect --format \
+     '{{slice .Name 1}}{{range $k, $v := .Config.Labels}}{{if ge (len $k) 8}}{{if eq (slice $k 0 8) "bulwark."}} {{$k}}={{printf "%q" $v}}{{end}}{{end}}{{end}}'
    ```
 
 2. Compare each with your compose files. Record only the ones you set
@@ -102,3 +113,7 @@ this check exists to catch.
    it appears in scan results and notifications.
 4. `bulwark scan` reads the record from `--data-dir`. Without `--data-dir` it
    has no record, so every trust label is ignored and its container held.
+
+Downgrading to a release without records keeps working, but that release
+drops the records the next time it saves its config store, so after
+upgrading again you record the labels again.

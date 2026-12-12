@@ -64,6 +64,11 @@ func LoadOrGenerateKey(dataDir string) ([]byte, error) {
 		return nil, fmt.Errorf("configstore: generate key: %w", err)
 	}
 	if err := writeKeyAtomic(path, key); err != nil {
+		if errors.Is(err, os.ErrExist) {
+			// Another process (the daemon, or a "bulwark labels" run)
+			// installed a key first: use that one, never a second.
+			return LoadOrGenerateKey(dataDir)
+		}
 		return nil, err
 	}
 	return key, nil
@@ -95,9 +100,22 @@ func writeKeyAtomic(path string, key []byte) error {
 		cleanup()
 		return fmt.Errorf("configstore: close key tmp: %w", err)
 	}
-	if err := os.Rename(tmpName, path); err != nil {
-		cleanup()
-		return fmt.Errorf("configstore: rename key tmp: %w", err)
+	// Link, not rename: it fails with ErrExist when a key is already there,
+	// so two processes starting on a fresh data dir cannot each install
+	// their own key and leave a store neither can decrypt.
+	err = os.Link(tmpName, path)
+	if err != nil && !errors.Is(err, os.ErrExist) {
+		// A filesystem without hard links: fall back to rename, which
+		// leaves only the (much narrower) first-start race.
+		if rerr := os.Rename(tmpName, path); rerr != nil {
+			cleanup()
+			return fmt.Errorf("configstore: install key: %w", rerr)
+		}
+		return nil
+	}
+	cleanup()
+	if err != nil {
+		return fmt.Errorf("configstore: install key: %w", err)
 	}
 	return nil
 }

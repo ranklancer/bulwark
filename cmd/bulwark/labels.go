@@ -7,8 +7,10 @@ import (
 	"fmt"
 	"io"
 	"os"
+	"path/filepath"
 	"sort"
 	"strings"
+	"syscall"
 	"text/tabwriter"
 	"time"
 
@@ -79,9 +81,23 @@ Flags:
   --json           (list) print JSON`)
 }
 
+// labelsStore opens the daemon's existing config store. It refuses a data dir
+// with no config.key (a typo'd --data-dir would otherwise get a fresh store
+// the daemon never reads, and "recorded" would be a lie), and one whose key
+// belongs to another user (a root-run CLI would leave root-owned files the
+// daemon then cannot read or lock, holding every container). Run it as the
+// daemon's user, e.g. "docker exec bulwark bulwark labels ...".
 func labelsStore(dataDir string) (*configstore.Store, error) {
 	if dataDir == "" {
 		return nil, errors.New("labels: --data-dir (or BULWARK_DATA_DIR) is required: the record lives in bulwark's config store")
+	}
+	keyPath := filepath.Join(dataDir, configstore.KeyFileName)
+	fi, err := os.Stat(keyPath)
+	if err != nil {
+		return nil, fmt.Errorf("labels: no config store in %s (%v); point --data-dir at the daemon's data directory, or start the daemon once first", dataDir, err)
+	}
+	if st, ok := fi.Sys().(*syscall.Stat_t); ok && int(st.Uid) != os.Geteuid() {
+		return nil, fmt.Errorf("labels: %s belongs to uid %d but this runs as uid %d; run as the daemon's user (docker exec bulwark bulwark labels ...)", keyPath, st.Uid, os.Geteuid())
 	}
 	return configstore.Open(dataDir)
 }

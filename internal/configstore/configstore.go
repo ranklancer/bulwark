@@ -166,30 +166,21 @@ func (s *Store) Reload() error {
 	if err != nil {
 		return err
 	}
-	if found {
-		s.data = d
-	}
+	s.adoptDisk(d, found)
 	return nil
 }
 
-// Save persists the current in-memory data to disk, atomically (tmp file
-// + rename) and encrypted under the AEAD key.
-//
-// Save writes the in-memory state as it is, without merging writes another
-// process made since this Store last read the file. Prefer Mutate.
-func (s *Store) Save() error {
-	s.mu.RLock()
-	plain, err := json.Marshal(s.data)
-	s.mu.RUnlock()
-	if err != nil {
-		return fmt.Errorf("configstore: encode: %w", err)
+// adoptDisk replaces the in-memory data with what readDisk returned. When the
+// file is missing, the other sections are kept (this process may simply not
+// have written yet) but the trust-label record is cleared: deleting
+// config.enc must withdraw every record, not leave the daemon honouring, and
+// then writing back, records it still holds in memory.
+func (s *Store) adoptDisk(d Data, found bool) {
+	if found {
+		s.data = d
+		return
 	}
-	nonce := make([]byte, s.aead.NonceSize())
-	if _, err := io.ReadFull(rand.Reader, nonce); err != nil {
-		return fmt.Errorf("configstore: nonce: %w", err)
-	}
-	ciphertext := s.aead.Seal(nonce, nonce, plain, nil)
-	return writeAtomic(s.path, ciphertext, 0o600)
+	s.data.TrustedLabels = nil
 }
 
 // Mutate runs fn under the write lock, passing a pointer to the live Data
@@ -211,11 +202,11 @@ func (s *Store) Mutate(fn func(*Data) error) (Data, error) {
 		return Data{}, err
 	}
 	defer unlock()
-	if d, found, err := s.readDisk(); err != nil {
+	d, found, err := s.readDisk()
+	if err != nil {
 		return Data{}, err
-	} else if found {
-		s.data = d
 	}
+	s.adoptDisk(d, found)
 
 	working := s.data.clone()
 	if err := fn(&working); err != nil {

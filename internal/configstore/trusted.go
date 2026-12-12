@@ -9,6 +9,7 @@ import (
 	"unicode"
 
 	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/pkg/types"
 )
 
 // TrustedLabel is one trust label (docker.IsTrustLabel) the operator recorded
@@ -169,10 +170,15 @@ func validateTrustedSet(rec map[string]TrustedLabel, now time.Time) error {
 	}
 	// ParseLabels treats a past expiry as a normal end of life. Recording one
 	// is a mistake: it could never be honoured.
+	// Both bounds are checked against the caller's clock too (ParseLabels
+	// reads the wall clock).
 	if raw, ok := kv["bulwark.verify.break-glass-expires"]; ok {
 		exp, err := time.Parse(time.RFC3339, strings.TrimSpace(raw))
 		if err == nil && !now.Before(exp) {
 			return fmt.Errorf("configstore: bulwark.verify.break-glass-expires=%q is already in the past", raw)
+		}
+		if err == nil && exp.After(now.Add(types.MaxBreakGlassWindow)) {
+			return fmt.Errorf("configstore: bulwark.verify.break-glass-expires=%q is more than %d days ahead", raw, int(types.MaxBreakGlassWindow.Hours()/24))
 		}
 	}
 	return nil

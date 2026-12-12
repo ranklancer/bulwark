@@ -2,6 +2,7 @@ package main
 
 import (
 	"bytes"
+	"context"
 	"log/slog"
 	"os"
 	"path/filepath"
@@ -10,6 +11,7 @@ import (
 	"time"
 
 	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/store"
 	"github.com/ranklancer/bulwark/internal/verify"
 )
@@ -20,6 +22,14 @@ import (
 // from the current image and looks operator-set; only the operator's record
 // in the config store makes a trust label count.
 
+// initStore creates the config store the daemon would have made in dir.
+func initStore(t *testing.T, dir string) {
+	t.Helper()
+	if _, err := configstore.Open(dir); err != nil {
+		t.Fatal(err)
+	}
+}
+
 // v2Image is the image the container runs now: it carries no bulwark labels.
 var v2Image = map[string]string{"org.opencontainers.image.version": "4.0.10"}
 
@@ -27,6 +37,7 @@ var v2Image = map[string]string{"org.opencontainers.image.version": "4.0.10"}
 // (bulwark labels trust) and returns the daemon's view of the record.
 func recordViaCLI(t *testing.T, dir string, now time.Time, pairs ...string) map[string]string {
 	t.Helper()
+	initStore(t, dir)
 	var out, errb bytes.Buffer
 	args := append([]string{"trust", "--data-dir", dir, "sonarr"}, pairs...)
 	if err := cmdLabelsWith(args, &out, &errb, labelsDeps{Now: func() time.Time { return now }}); err != nil {
@@ -199,6 +210,15 @@ func TestLabelProvenance_UnreadableStoreFailsClosed(t *testing.T) {
 func TestCmdLabels(t *testing.T) {
 	t.Setenv("BULWARK_DATA_DIR", "")
 	dir := t.TempDir()
+	// A data dir the daemon never initialised (e.g. a typo'd --data-dir)
+	// is refused, not silently given a fresh store nobody reads.
+	if err := cmdLabelsWith([]string{"trust", "--data-dir", filepath.Join(dir, "typo"), "db", "bulwark.enable=false"}, &bytes.Buffer{}, &bytes.Buffer{}, labelsDeps{}); err == nil {
+		t.Fatal("labels trust on an uninitialised data dir must fail")
+	}
+	if _, err := os.Stat(filepath.Join(dir, "typo")); err == nil {
+		t.Fatal("labels must not create a data dir")
+	}
+	initStore(t, dir)
 	run := func(args ...string) (string, error) {
 		var out, errb bytes.Buffer
 		err := cmdLabelsWith(args, &out, &errb, labelsDeps{})
@@ -254,5 +274,78 @@ func TestCmdLabels(t *testing.T) {
 	}
 	if out, err := run("help"); err != nil || !strings.Contains(out, "Trust labels") {
 		t.Fatalf("help: %v %q", err, out)
+	}
+}
+
+// The daemon re-reads the record every scan cycle: a record made with the
+// CLI while it runs takes effect at a later cycle, and so does a revocation.
+func TestLabelProvenance_DaemonPicksUpRecordEachCycle(t *testing.T) {
+	t.Setenv("BULWARK_DATA_DIR", "")
+	dir := t.TempDir()
+	st, err := store.Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	dockerStub := &runTestDocker{
+		containers: []docker.Container{{
+			ID: "c1", Name: "sonarr", Image: ltImage, ImageID: "sha256:local",
+			Labels: map[string]string{"bulwark.enable": "false"},
+		}},
+		images: map[string]*docker.ImageInspect{
+			"sha256:local": {RepoDigests: []string{"lscr.io/linuxserver/sonarr@sha256:old"}},
+		},
+	}
+	regStub := &runTestRegistry{digestForTag: map[string]string{ltImage: "sha256:new"}}
+	addr := freePort(t)
+	ctx, cancel := context.WithCancel(context.Background())
+	defer cancel()
+	done := make(chan error, 1)
+	go func() {
+		var stdout, stderr bytes.Buffer
+		done <- cmdRunWith([]string{"--config", writeCfg(t, "snapshots:\n  backend: none\n  allow_apply_without_backend: true\n"), "--listen", addr, "--scan-interval", "20ms", "--no-fetch-notes", "--data-dir", dir},
+			&stdout, &stderr, runDeps{Docker: dockerStub, Registry: regStub, Store: st, Ctx: ctx})
+	}()
+	waitForReady(t, addr)
+
+	// latest waits for a scan recorded after `after` and reports whether the
+	// container was skipped (opt-out honoured) in it.
+	latest := func(after time.Time) bool {
+		t.Helper()
+		deadline := time.Now().Add(3 * time.Second)
+		for time.Now().Before(deadline) {
+			scans, _ := st.ListScans(1)
+			if len(scans) > 0 && scans[0].StartedAt.After(after) {
+				full, err := st.GetScan(scans[0].ID)
+				if err == nil && len(full.Results) == 1 {
+					return full.Results[0].Skipped
+				}
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		t.Fatal("no new scan recorded")
+		return false
+	}
+
+	if latest(time.Now()) {
+		t.Fatal("an unrecorded opt-out must not be honoured (container held, not skipped)")
+	}
+	var out, errb bytes.Buffer
+	if err := cmdLabelsWith([]string{"trust", "--data-dir", dir, "sonarr", "bulwark.enable=false"}, &out, &errb, labelsDeps{}); err != nil {
+		t.Fatalf("labels trust: %v (%s)", err, errb.String())
+	}
+	if !latest(time.Now()) {
+		t.Fatal("the daemon must honour a record made while it runs, at the next cycle")
+	}
+	if err := cmdLabelsWith([]string{"revoke", "--data-dir", dir, "sonarr"}, &out, &errb, labelsDeps{}); err != nil {
+		t.Fatal(err)
+	}
+	if latest(time.Now()) {
+		t.Fatal("the daemon must drop a revoked record at the next cycle")
+	}
+	cancel()
+	select {
+	case <-done:
+	case <-time.After(5 * time.Second):
+		t.Fatal("daemon did not stop")
 	}
 }

@@ -297,3 +297,94 @@ func TestStore_PreProvenanceStoreHasNoRecords(t *testing.T) {
 		t.Fatalf("an old store must yield no trust records, got %v", got)
 	}
 }
+
+// Deleting config.enc withdraws every trust record: the daemon must neither
+// keep honouring the records it holds in memory nor write them back.
+func TestStore_DeletedFileWithdrawsRecords(t *testing.T) {
+	dir := t.TempDir()
+	s, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.TrustLabels("c", map[string]string{"bulwark.enable": "false"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ds := "tank/x"
+	if err := s.SetContainerOverride("x", ContainerOverride{SnapshotDataset: &ds}); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, FileName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Reload(); err != nil {
+		t.Fatal(err)
+	}
+	if got := s.TrustedLabels("c"); got != nil {
+		t.Fatalf("records must go with the file: %v", got)
+	}
+	// Put one back in memory, delete again, then a dashboard edit: the
+	// write must not resurrect it.
+	if err := s.TrustLabels("c", map[string]string{"bulwark.enable": "false"}, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Remove(filepath.Join(dir, FileName)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.SetContainerOverride("y", ContainerOverride{SnapshotDataset: &ds}); err != nil {
+		t.Fatal(err)
+	}
+	fresh, err := Open(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := fresh.AllTrustedLabels(); len(got) != 0 {
+		t.Fatalf("a write after the file was deleted must not restore trust records: %v", got)
+	}
+}
+
+// The clock passed in bounds the expiry on both sides.
+func TestTrustLabels_PinnedClockBoundsExpiry(t *testing.T) {
+	s, err := Open(t.TempDir())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Recorded "a year ago" with an expiry 40 days after that: within 30
+	// days of the wall clock's past, but too far from the given clock.
+	then := time.Now().AddDate(-1, 0, 0)
+	exp := then.Add(40 * 24 * time.Hour).UTC().Format(time.RFC3339)
+	err = s.TrustLabels("c", map[string]string{tlBG: "r", tlExp: exp}, then)
+	if err == nil || !strings.Contains(err.Error(), "days ahead") {
+		t.Fatalf("err = %v, want the 30-day cap against the given clock", err)
+	}
+}
+
+// Processes starting together on a fresh data dir agree on one key.
+func TestLoadOrGenerateKey_ConcurrentFirstUseAgrees(t *testing.T) {
+	for round := 0; round < 20; round++ {
+		dir := t.TempDir()
+		const n = 6
+		keys := make([][]byte, n)
+		errs := make([]error, n)
+		var wg sync.WaitGroup
+		for i := 0; i < n; i++ {
+			wg.Add(1)
+			go func(i int) {
+				defer wg.Done()
+				keys[i], errs[i] = LoadOrGenerateKey(dir)
+			}(i)
+		}
+		wg.Wait()
+		onDisk, err := os.ReadFile(filepath.Join(dir, KeyFileName))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for i := range keys {
+			if errs[i] != nil {
+				t.Fatal(errs[i])
+			}
+			if string(keys[i]) != string(onDisk) {
+				t.Fatalf("round %d: caller %d got a key that is not the one on disk", round, i)
+			}
+		}
+	}
+}
