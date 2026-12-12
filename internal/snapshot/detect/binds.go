@@ -139,7 +139,7 @@ type resolved struct {
 // "" when the source is on a candidate filesystem but cannot be mapped.
 func (t *MountTable) resolveBind(source, fsType string) (r resolved, found bool) {
 	m, ok := t.FindContaining(source)
-	if !ok || m.MountPoint == "/" || (fsType != "" && m.FSType != fsType) {
+	if !ok || t.onRootFilesystem(m) || (fsType != "" && m.FSType != fsType) {
 		return resolved{}, false
 	}
 	tgt := t.InferSnapshotTarget(m, source)
@@ -152,14 +152,77 @@ func (t *MountTable) resolveBind(source, fsType string) (r resolved, found bool)
 	return resolved{target: tgt, root: tgt}, true
 }
 
+// onRootFilesystem reports whether m belongs to the filesystem that holds
+// "/": for ZFS, any dataset in the root's pool (TrueNAS SCALE and
+// root-on-ZFS distributions split the OS into child datasets such as
+// .../var, which holds the Docker socket); for Btrfs, any mount of the
+// root's device. OS data is never a snapshot target.
+func (t *MountTable) onRootFilesystem(m Mount) bool {
+	if m.MountPoint == "/" {
+		return true
+	}
+	for _, r := range t.all {
+		if r.MountPoint != "/" || r.FSType != m.FSType {
+			continue
+		}
+		if m.FSType == "zfs" {
+			return poolOf(r.Source) == poolOf(m.Source)
+		}
+		return r.Source == m.Source
+	}
+	return false
+}
+
+func poolOf(dataset string) string {
+	if i := strings.Index(dataset, "/"); i >= 0 {
+		return dataset[:i]
+	}
+	return dataset
+}
+
+// coversOtherFilesystem reports whether a writable bind at src contains a
+// separate dataset or mounted subvolume below it, or the ZFS target has a
+// legacy-mounted child whose path is unknown. Either way one snapshot of
+// the target would not cover everything the container writes.
+func (t *MountTable) coversOtherFilesystem(src string, target resolved, fsType string) bool {
+	src = filepath.Clean(src)
+	for _, m := range t.all {
+		if m.MountPoint != src && pathContains(src, m.MountPoint) && !t.onRootFilesystem(m) {
+			return true
+		}
+	}
+	if fsType == "zfs" || fsType == "" {
+		for name := range t.legacy {
+			if !strings.HasPrefix(name, target.target+"/") {
+				continue
+			}
+			known := false
+			for _, m := range t.all {
+				if m.FSType == "zfs" && m.Source == name {
+					known = true
+				}
+			}
+			if !known {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // ResolveTarget infers the snapshot target for a container and refuses
 // when restoring it would be unsafe. Rules:
 //
 //   - Only writable binds choose the target; read-only binds and binds on
 //     filesystems bulwark cannot snapshot (including "/") are ignored.
 //   - The writable binds on candidate filesystems must all resolve to one
-//     target (ErrNoTarget for none, ErrAmbiguousTarget for several or for
-//     one that cannot be mapped).
+//     target (ErrNoTarget for none, ErrAmbiguousTarget for several, for
+//     one that cannot be mapped, or for one that contains a separate
+//     dataset or mounted subvolume, or a legacy-mounted child dataset
+//     whose path is unknown).
+//   - The filesystem holding "/" is never a candidate (see
+//     onRootFilesystem), and with fsType "zfs" a table whose ZFS rows
+//     did not come from the zfs tool is refused.
 //   - Another container in others (name -> binds; the caller passes the
 //     other running containers, not this one) makes the target shared
 //     (ErrSharedTarget) when one of its binds lies inside the target and
@@ -174,6 +237,9 @@ func (t *MountTable) resolveBind(source, fsType string) (r resolved, found bool)
 func ResolveTarget(self []BindMount, others map[string][]BindMount, tbl *MountTable, fsType string) (string, error) {
 	if tbl == nil {
 		return "", fmt.Errorf("%w: no mount table", ErrNoTarget)
+	}
+	if fsType == "zfs" && tbl.zfsUnverified {
+		return "", fmt.Errorf("%w: the zfs tool did not report dataset mountpoints", ErrNoTarget)
 	}
 	var chosen resolved
 	var targets []string
@@ -202,6 +268,14 @@ func ResolveTarget(self []BindMount, others map[string][]BindMount, tbl *MountTa
 	}
 	if len(targets) > 0 {
 		return "", fmt.Errorf("%w: %s and %s", ErrAmbiguousTarget, chosen.target, strings.Join(targets, ", "))
+	}
+	for _, b := range self {
+		if b.ReadOnly {
+			continue
+		}
+		if r, found := tbl.resolveBind(b.Source, fsType); found && tbl.coversOtherFilesystem(b.Source, r, fsType) {
+			return "", fmt.Errorf("%w: a writable bind of %s contains another dataset or subvolume", ErrAmbiguousTarget, chosen.target)
+		}
 	}
 	names := make([]string, 0, len(others))
 	for n := range others {

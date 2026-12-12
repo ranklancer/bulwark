@@ -37,6 +37,11 @@ func (u *Updater) inferSnapshotTarget(ctx context.Context, insp *docker.Containe
 	if fsType != "zfs" && fsType != "btrfs" {
 		return "", fmt.Errorf("the %s backend does not support auto-inferred targets; set an explicit target", fsType)
 	}
+	// Reload so a dataset created since startup is seen.
+	tbl, err := u.MountTable.Fresh(ctx)
+	if err != nil {
+		return "", fmt.Errorf("reload host mount table: %w", err)
+	}
 	self, err := detect.ParseHostConfigBinds(insp.HostConfig)
 	if err != nil {
 		return "", fmt.Errorf("parse binds: %w", err)
@@ -67,5 +72,5 @@ func (u *Updater) inferSnapshotTarget(ctx context.Context, insp *docker.Containe
 		}
 		others[c.Name] = binds
 	}
-	return detect.ResolveTarget(self, others, u.MountTable, fsType)
+	return detect.ResolveTarget(self, others, tbl, fsType)
 }

@@ -284,3 +284,91 @@ func TestLoadMountTable_LegacyDatasetKept(t *testing.T) {
 		t.Fatal("non-legacy /proc row must still be dropped")
 	}
 }
+
+// TrueNAS SCALE splits the OS into child datasets of boot-pool; the
+// Docker socket lives on .../var. Neither it nor any other boot-pool
+// dataset may become a target.
+func splitBootPoolTable() *MountTable {
+	return NewMountTable([]Mount{
+		{Source: "boot-pool/ROOT/25.10", MountPoint: "/", FSType: "zfs"},
+		{Source: "boot-pool/ROOT/25.10/var", MountPoint: "/var", FSType: "zfs"},
+		{Source: "boot-pool/ROOT/25.10/etc", MountPoint: "/etc", FSType: "zfs"},
+		{Source: "tank/apps/x", MountPoint: "/mnt/tank/apps/x", FSType: "zfs"},
+	})
+}
+
+func TestResolveTarget_SplitBootPoolNeverChosen(t *testing.T) {
+	tbl := splitBootPoolTable()
+	// Scenario A: only the socket on a snapshot fs -> no target.
+	if got, err := ResolveTarget([]BindMount{{Source: "/var/run/docker.sock"}}, nil, tbl, "zfs"); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("socket-only: got %q, %v; want ErrNoTarget", got, err)
+	}
+	// Scenario B: app data plus socket -> the app dataset, not ambiguous.
+	got, err := ResolveTarget([]BindMount{{Source: "/var/run/docker.sock"}, {Source: "/mnt/tank/apps/x/config"}}, nil, tbl, "zfs")
+	if err != nil || got != "tank/apps/x" {
+		t.Fatalf("app+socket: got %q, %v; want tank/apps/x", got, err)
+	}
+}
+
+func TestResolveTarget_ZFSUnverifiedRefuses(t *testing.T) {
+	tbl := zfsTable()
+	tbl.zfsUnverified = true
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db"}}, nil, tbl, "zfs"); !errors.Is(err, ErrNoTarget) {
+		t.Fatalf("err = %v, want ErrNoTarget", err)
+	}
+}
+
+// A writable bind that contains a separate child dataset would be only
+// partly covered by one snapshot.
+func TestResolveTarget_BindContainingChildDatasetIsAmbiguous(t *testing.T) {
+	tbl := &MountTable{all: []Mount{
+		{Source: "tank/apps/nc", MountPoint: "/mnt/tank/apps/nc", FSType: "zfs"},
+		{Source: "tank/apps/nc/data", MountPoint: "/mnt/tank/apps/nc/data", FSType: "zfs"},
+	}}
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/nc"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Fatalf("err = %v, want ErrAmbiguousTarget", err)
+	}
+}
+
+// A legacy-mounted child whose path bulwark cannot see (containerised)
+// may sit under the bind: refuse.
+func TestResolveTarget_UnknownLegacyChildIsAmbiguous(t *testing.T) {
+	tbl := zfsTable()
+	tbl.legacy = map[string]bool{"tank/apps/db/wal": true, "tank/other": true}
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db/data"}}, nil, tbl, "zfs"); !errors.Is(err, ErrAmbiguousTarget) {
+		t.Fatalf("err = %v, want ErrAmbiguousTarget", err)
+	}
+	tbl.legacy = map[string]bool{"tank/other": true}
+	if _, err := ResolveTarget([]BindMount{{Source: "/mnt/tank/apps/db/data"}}, nil, tbl, "zfs"); err != nil {
+		t.Fatalf("unrelated legacy dataset: %v", err)
+	}
+}
+
+func TestMountTable_Fresh(t *testing.T) {
+	static := NewMountTable(nil)
+	if got, err := static.Fresh(context.Background()); err != nil || got != static {
+		t.Fatalf("static table: %v %v", got, err)
+	}
+	newer := zfsTable()
+	tbl := &MountTable{reload: func(context.Context) (*MountTable, error) { return newer, nil }}
+	if got, _ := tbl.Fresh(context.Background()); got != newer {
+		t.Fatal("Fresh did not reload")
+	}
+	tbl.reload = func(context.Context) (*MountTable, error) { return nil, errors.New("boom") }
+	if _, err := tbl.Fresh(context.Background()); err == nil {
+		t.Fatal("reload error must surface")
+	}
+	var nilTbl *MountTable
+	if got, err := nilTbl.Fresh(context.Background()); got != nil || err != nil {
+		t.Fatal("nil table")
+	}
+}
+
+func TestLoadMountTable_NoZFSToolMarksUnverified(t *testing.T) {
+	r := snapshot.NewFakeRunner()
+	r.SetAvailable("zfs", false)
+	tbl, _ := loadMountTable(context.Background(), fstest.MapFS{}, r)
+	if !tbl.zfsUnverified {
+		t.Fatal("want zfsUnverified")
+	}
+}

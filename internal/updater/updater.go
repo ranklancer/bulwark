@@ -246,6 +246,31 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 		}
 	}
 
+	// --- 1.45. Auto-infer SnapshotTarget when the operator opted in via
+	// the bulwark.snapshot.auto label and didn't supply an explicit
+	// dataset. A miss or a refusal (shared dataset, no mount table)
+	// aborts here, before any container change: the operator asked for
+	// a data snapshot, so proceeding without one would be a silent
+	// downgrade. It runs before the pre-update hook and the pull so a
+	// refusal leaves no side effects. With no snapshot backend at all
+	// (an explicit operator opt-out at startup) it only warns.
+	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots == nil {
+		logger.Warn("updater: snapshot auto-infer requested but no snapshot backend is active; updating without a snapshot",
+			"container", originalName)
+	}
+	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots != nil {
+		target, err := u.inferSnapshotTarget(ctx, insp)
+		if err != nil {
+			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
+			logger.Warn("updater: snapshot auto-infer refused; update not applied",
+				"container", originalName, "err", err)
+			return res
+		}
+		opts.SnapshotTarget = target
+		logger.Info("updater: snapshot auto-infer matched",
+			"container", originalName, "target", target)
+	}
+
 	// --- 1.5. Pre-update hook ----------------------------------------------
 	// Runs BEFORE pull so users can drain connections / take application-
 	// level snapshots before any system mutations happen. Failure aborts.
@@ -267,29 +292,6 @@ func (u *Updater) ApplyWithOptions(ctx context.Context, containerID, targetImage
 	if err := u.Docker.PullImage(ctx, targetImage); err != nil {
 		res.Err = fmt.Errorf("pull: %w", err)
 		return res
-	}
-
-	// --- 2.4. Auto-infer SnapshotTarget when the operator opted in via
-	// the bulwark.snapshot.auto label and didn't supply an explicit
-	// dataset. A miss or a refusal (shared dataset, no mount table)
-	// aborts here, before any container change: the operator asked for
-	// a data snapshot, so proceeding without one would be a silent
-	// downgrade.
-	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots == nil {
-		logger.Warn("updater: snapshot auto-infer requested but no snapshot backend is active; updating without a snapshot",
-			"container", originalName)
-	}
-	if opts.SnapshotAutoInfer && opts.SnapshotTarget == "" && u.Snapshots != nil {
-		target, err := u.inferSnapshotTarget(ctx, insp)
-		if err != nil {
-			res.Err = fmt.Errorf("snapshot auto-infer: %w", err)
-			logger.Warn("updater: snapshot auto-infer refused; update not applied",
-				"container", originalName, "err", err)
-			return res
-		}
-		opts.SnapshotTarget = target
-		logger.Info("updater: snapshot auto-infer matched",
-			"container", originalName, "target", target)
 	}
 
 	// --- 2.5. Take a filesystem snapshot, if configured ---------------------

@@ -46,6 +46,28 @@ type MountTable struct {
 	// stat reports (device, inode) for a path; used to find a Btrfs
 	// subvolume root. Defaults to statDevIno.
 	stat func(path string) (dev, ino uint64, err error)
+
+	// zfsUnverified is true when the table was loaded from the host but
+	// the zfs tool did not answer, so ZFS rows (if any) are bulwark's own
+	// namespace paths and cannot be trusted as host paths.
+	zfsUnverified bool
+	// legacy holds datasets with mountpoint=legacy; a legacy dataset
+	// without a row in all is one whose host mount path is unknown.
+	legacy map[string]bool
+	// reload rebuilds the table from the host; nil for tables built by
+	// NewMountTable.
+	reload func(ctx context.Context) (*MountTable, error)
+}
+
+// Fresh returns a newly loaded table when this one was loaded from the
+// host, so datasets created since startup (TrueNAS makes one per app)
+// are seen; otherwise it returns t. A reload error is returned, not
+// papered over with the stale table.
+func (t *MountTable) Fresh(ctx context.Context) (*MountTable, error) {
+	if t == nil || t.reload == nil {
+		return t, nil
+	}
+	return t.reload(ctx)
 }
 
 // zfsListTimeout bounds the startup `zfs list`; a hung zfs tool must not
@@ -55,20 +77,34 @@ const zfsListTimeout = 30 * time.Second
 // LoadMountTable builds the host mount table: ZFS from the zfs tool when
 // it runs, Btrfs (and ZFS as a fallback) from /proc/mounts.
 func LoadMountTable() (*MountTable, error) {
-	ctx, cancel := context.WithTimeout(context.Background(), zfsListTimeout)
+	return loadHost(context.Background())
+}
+
+func loadHost(ctx context.Context) (*MountTable, error) {
+	ctx, cancel := context.WithTimeout(ctx, zfsListTimeout)
 	defer cancel()
-	return loadMountTable(ctx, os.DirFS("/"), snapshot.ExecRunner{})
+	tbl, err := loadMountTable(ctx, os.DirFS("/"), snapshot.ExecRunner{})
+	if tbl != nil {
+		tbl.reload = loadHost
+	}
+	return tbl, err
 }
 
 func loadMountTable(ctx context.Context, probeFS fs.FS, r snapshot.Runner) (*MountTable, error) {
 	tbl, err := loadMountTableFromFS(probeFS)
-	if err != nil || r == nil || !r.Available(ctx, "zfs") {
+	if err != nil {
 		return tbl, err
+	}
+	if r == nil || !r.Available(ctx, "zfs") {
+		tbl.zfsUnverified = true
+		return tbl, nil
 	}
 	zfsMounts, legacy, ok := listZFSMounts(ctx, r)
 	if !ok {
+		tbl.zfsUnverified = true
 		return tbl, nil
 	}
+	tbl.legacy = legacy
 	// The zfs tool answered: its host mountpoints replace whatever ZFS
 	// rows bulwark's own namespace showed, except for datasets with
 	// mountpoint=legacy, whose mount path only /proc/mounts knows.

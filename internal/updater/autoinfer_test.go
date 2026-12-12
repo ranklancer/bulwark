@@ -55,7 +55,7 @@ func autoInferUpdater(d DockerClient, snap *fakeSnapshotBackend) *Updater {
 func assertNoMutation(t *testing.T, fd *fakeDocker, snap *fakeSnapshotBackend) {
 	t.Helper()
 	for _, op := range fd.ops {
-		if strings.HasPrefix(op, "stop") || strings.HasPrefix(op, "rename") || strings.HasPrefix(op, "create") {
+		if strings.HasPrefix(op, "pull") || strings.HasPrefix(op, "stop") || strings.HasPrefix(op, "rename") || strings.HasPrefix(op, "create") {
 			t.Fatalf("container mutated after refusal: %v", fd.ops)
 		}
 	}
