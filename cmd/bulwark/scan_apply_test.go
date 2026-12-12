@@ -47,6 +47,14 @@ type stubUpdaterDocker struct {
 
 	// lastCreate is the config passed to the most recent CreateContainer.
 	lastCreate docker.CreateContainerConfig
+
+	// running is what ListContainers reports (snapshot auto-infer's
+	// shared-dataset check).
+	running []docker.Container
+}
+
+func (s *stubUpdaterDocker) ListContainers(_ context.Context, _ bool) ([]docker.Container, error) {
+	return s.running, nil
 }
 
 func (s *stubUpdaterDocker) PullImage(_ context.Context, ref string) error {

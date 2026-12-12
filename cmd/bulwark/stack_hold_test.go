@@ -1,0 +1,213 @@
+package main
+
+import (
+	"context"
+	"errors"
+	"log/slog"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/ranklancer/bulwark/internal/api"
+	"github.com/ranklancer/bulwark/internal/docker"
+	"github.com/ranklancer/bulwark/internal/scanner"
+	"github.com/ranklancer/bulwark/internal/snapshot"
+	"github.com/ranklancer/bulwark/internal/snapshot/detect"
+	"github.com/ranklancer/bulwark/internal/store"
+	"github.com/ranklancer/bulwark/internal/updater"
+	"github.com/ranklancer/bulwark/pkg/types"
+)
+
+// stackFixture is a compose project "media": db, and app depending on db,
+// both with a SAFE update. appLabels are added to app's labels.
+func stackFixture(appLabels map[string]string) ([]scanner.Result, *stubUpdaterDocker) {
+	mk := func(id, name string, extra map[string]string) scanner.Result {
+		labels := map[string]string{
+			"com.docker.compose.project": "media",
+			"com.docker.compose.service": name,
+		}
+		for k, v := range extra {
+			labels[k] = v
+		}
+		return scanner.Result{
+			Container:      docker.Container{ID: id, Name: name, Image: "example.com/" + name + ":1", Labels: labels},
+			LocalDigest:    "sha256:old",
+			RegistryDigest: "sha256:new",
+			Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
+		}
+	}
+	app := map[string]string{"com.docker.compose.depends_on": "db:service_started:true"}
+	for k, v := range appLabels {
+		app[k] = v
+	}
+	// app first in scan order; dependency order puts db first.
+	results := []scanner.Result{mk("app-id", "app", app), mk("db-id", "db", nil)}
+	stub := &stubUpdaterDocker{
+		startupHealth: docker.HealthHealthy,
+		containers: map[string]*docker.ContainerInspect{
+			"app-id": sampleUpdaterInspect("app-id", "app", "example.com/app:1"),
+			"db-id":  sampleUpdaterInspect("db-id", "db", "example.com/db:1"),
+		},
+	}
+	return results, stub
+}
+
+func openStore(t *testing.T) *store.Store {
+	t.Helper()
+	st, err := store.Open(t.TempDir())
+	if err != nil {
+		t.Fatalf("store.Open: %v", err)
+	}
+	return st
+}
+
+// A held app holds its whole compose project, including db, which comes
+// FIRST in dependency order and so used to be applied before app was held.
+func TestApplyEligibleUpdates_HeldPeerHoldsComposeStack(t *testing.T) {
+	st := openStore(t)
+	// A snapshot request with no backend active is a snapshot hold.
+	results, stub := stackFixture(map[string]string{"bulwark.snapshot.dataset": "tank/app"})
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+
+	if oc := out["app"]; !oc.Blocked || !strings.HasPrefix(oc.HoldReason, "snapshot hold: ") {
+		t.Fatalf("app must be held, got %+v", oc)
+	}
+	if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" || oc.Success {
+		t.Fatalf("db must be stack-skipped behind held app, got %+v", oc)
+	}
+	if len(stub.pullOrder) != 0 {
+		t.Fatalf("nothing in a held stack may be pulled, pulled %v", stub.pullOrder)
+	}
+	found := false
+	for _, d := range auditDetails(t, st) {
+		if strings.Contains(d, `peer "app" was held`) {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("no stack-skip audit naming the held peer: %v", auditDetails(t, st))
+	}
+}
+
+// Unusable bulwark.* labels hold the container and its compose project.
+func TestApplyEligibleUpdates_LabelProblemHoldsComposeStack(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(nil)
+	results[0].LabelProblems = []string{"bulwark.risk: unknown value"}
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	if _, ok := out["app"]; ok {
+		t.Fatalf("app with label problems is not an apply candidate, got %+v", out["app"])
+	}
+	if oc := out["db"]; !oc.StackSkipped || oc.StackPeer != "app" {
+		t.Fatalf("db must be stack-skipped behind app's label hold, got %+v", oc)
+	}
+	if len(stub.pullOrder) != 0 {
+		t.Fatalf("nothing in a held stack may be pulled, pulled %v", stub.pullOrder)
+	}
+}
+
+// A hold in one project does not touch another project or a standalone
+// container.
+func TestApplyEligibleUpdates_HoldStaysInItsStack(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(map[string]string{"bulwark.snapshot.dataset": "tank/app"})
+	results = append(results, scanner.Result{
+		Container:      docker.Container{ID: "solo-id", Name: "solo", Image: "example.com/solo:1", Labels: map[string]string{}},
+		LocalDigest:    "sha256:old",
+		RegistryDigest: "sha256:new",
+		Assessment:     &types.RiskAssessment{Level: types.RiskSafe},
+	})
+	stub.containers["solo-id"] = sampleUpdaterInspect("solo-id", "solo", "example.com/solo:1")
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	out := applyEligibleUpdates(context.Background(), results, upd, st, nil, slog.Default(), nil, api.NewMetrics(), nil)
+	if oc := out["solo"]; !oc.Success {
+		t.Fatalf("standalone container must still apply, got %+v", oc)
+	}
+}
+
+// Dry-run runs the same holds: a held container is reported held, its
+// stack peer stack-skipped, and neither as "would apply".
+func TestApplyEligibleDryRun_ReportsHoldsNotWouldApply(t *testing.T) {
+	st := openStore(t)
+	results, stub := stackFixture(map[string]string{"bulwark.snapshot.dataset": "tank/app"})
+	upd := &updater.Updater{Docker: stub, Logger: slog.Default()}
+	out := applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), nil, nil)
+	if oc := out["app"]; oc.Success || !oc.Blocked {
+		t.Fatalf("dry-run must report app held, got %+v", oc)
+	}
+	if oc := out["db"]; oc.Success || !oc.StackSkipped {
+		t.Fatalf("dry-run must report db stack-skipped, got %+v", oc)
+	}
+	if stub.pulls+stub.stops+stub.creates != 0 {
+		t.Fatalf("dry-run touched containers: pulls=%d stops=%d creates=%d", stub.pulls, stub.stops, stub.creates)
+	}
+	events, err := st.ReadAudit(10)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(events) == 0 {
+		t.Fatal("dry-run holds must be audited")
+	}
+	for _, e := range events {
+		if !strings.HasPrefix(e.Detail, "dry-run") {
+			t.Errorf("dry-run audit not marked: %+v", e)
+		}
+		if e.Action == store.ActionApplied {
+			t.Errorf("dry-run recorded a would-apply for a held stack: %+v", e)
+		}
+	}
+}
+
+// Dry-run of an auto-snapshot container runs the real inference: a shared
+// dataset is reported as held, an exclusive one as would-apply.
+func TestApplyEligibleDryRun_AutoSnapshotInference(t *testing.T) {
+	st := openStore(t)
+	results, stub, upd, fr := autoFixture(t)
+	out := applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), nil, nil)
+	if oc := out["sonarr"]; !oc.Success {
+		t.Fatalf("exclusive dataset: dry-run must report would-apply, got %+v", oc)
+	}
+	stub.containers["radarr-id"] = sampleUpdaterInspect("radarr-id", "radarr", "example.com/radarr:1")
+	stub.containers["radarr-id"].HostConfig = []byte(`{"Binds":["/mnt/tank/apps/radarr:/config"]}`)
+	stub.running = append(stub.running, docker.Container{ID: "radarr-id", Name: "radarr"})
+	out = applyEligibleDryRun(context.Background(), results, upd, st, slog.Default(), nil, nil)
+	if oc := out["sonarr"]; oc.Success || !oc.Blocked || !strings.Contains(oc.HoldReason, detect.ErrSharedTarget.Error()) {
+		t.Fatalf("shared dataset: dry-run must report held, got %+v", oc)
+	}
+	if len(fr.Calls()) != 0 || stub.pulls != 0 {
+		t.Fatalf("dry-run must not snapshot or pull: zfs=%v pulls=%d", fr.Calls(), stub.pulls)
+	}
+}
+
+// newApplyUpdater is what both `run --apply` and `scan --apply` build: it
+// must carry the host mount table, or every bulwark.snapshot.auto
+// container is held.
+func TestNewApplyUpdater_LoadsMountTable(t *testing.T) {
+	want := detect.NewMountTable(nil)
+	prev := loadMountTable
+	loadMountTable = func() (*detect.MountTable, error) { return want, nil }
+	t.Cleanup(func() { loadMountTable = prev })
+
+	u, err := newApplyUpdater(&docker.Client{}, snapshot.NewZFS(snapshot.NewFakeRunner()), nil, 60*time.Second, false, slog.Default())
+	if err != nil {
+		t.Fatalf("newApplyUpdater: %v", err)
+	}
+	if u.MountTable != want {
+		t.Fatal("newApplyUpdater did not wire the host mount table")
+	}
+}
+
+// A mount table that cannot load leaves it nil (auto-snapshot containers
+// are then held) without failing startup.
+func TestNewApplyUpdater_MountTableErrorIsNotFatal(t *testing.T) {
+	prev := loadMountTable
+	loadMountTable = func() (*detect.MountTable, error) { return nil, errors.New("no /proc") }
+	t.Cleanup(func() { loadMountTable = prev })
+
+	u, err := newApplyUpdater(&docker.Client{}, nil, nil, 60*time.Second, false, slog.Default())
+	if err != nil || u == nil || u.MountTable != nil {
+		t.Fatalf("got u=%v err=%v, want an updater with no mount table", u, err)
+	}
+}

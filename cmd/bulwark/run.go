@@ -19,7 +19,6 @@ import (
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/reconcile"
 	"github.com/ranklancer/bulwark/internal/registry"
@@ -279,15 +278,6 @@ Flags:`)
 	// If --apply is set we need a concrete *docker.Client (write methods).
 	// Tests inject deps.Updater; production constructs one when dockerClient
 	// is the real *docker.Client we built earlier.
-	// Load the host's mount table once at startup so auto-snapshot
-	// inference doesn't re-stat /proc/mounts on every apply. Failures
-	// are logged + downgraded — auto-inference silently falls back to
-	// "no target inferred" when the table is unavailable.
-	mountTable, mtErr := detect.LoadMountTable()
-	if mtErr != nil {
-		logger.Warn("run: load mount table failed; auto-snapshot disabled", "err", mtErr)
-	}
-
 	snapBackend, snapErr := enforceSnapshotApply(*apply, loaded, configStore, logger)
 	if snapErr != nil {
 		return fmt.Errorf("run: %w", snapErr)
@@ -295,19 +285,11 @@ Flags:`)
 	var upd *updater.Updater
 	if *apply {
 		if dc, ok := dockerClient.(*docker.Client); ok {
-			upd = &updater.Updater{
-				Docker:        dc,
-				Snapshots:     snapBackend,
-				Hooks:         hooks.ExecRunner{HooksRoot: hooksRoot(loaded)},
-				Logger:        logger,
-				HealthTimeout: *healthTimeout,
-				MountTable:    mountTable,
-			}
-			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
+			var err error
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
 				return fmt.Errorf("run: health settings: %w", err)
 			}
-			hs.applyTo(upd)
 		} else if deps.Updater != nil {
 			upd = deps.Updater
 		} else {

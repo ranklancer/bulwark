@@ -17,7 +17,6 @@ import (
 	"github.com/ranklancer/bulwark/internal/config"
 	"github.com/ranklancer/bulwark/internal/configstore"
 	"github.com/ranklancer/bulwark/internal/docker"
-	"github.com/ranklancer/bulwark/internal/hooks"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/registry"
 	"github.com/ranklancer/bulwark/internal/releasenotes"
@@ -206,18 +205,11 @@ Flags:`)
 		// *docker.Client provides. Production paths construct a real client
 		// when --apply is set; tests inject one via deps.
 		if dc, ok := dockerClient.(*docker.Client); ok {
-			upd = &updater.Updater{
-				Docker:        dc,
-				Snapshots:     snapBackend,
-				Hooks:         hooks.ExecRunner{HooksRoot: hooksRoot(loaded)},
-				Logger:        logger,
-				HealthTimeout: *healthTimeout,
-			}
-			hs, err := resolveHealth(loaded, *healthTimeout, flagPassed(fs, "health-timeout"))
+			var err error
+			upd, err = newApplyUpdater(dc, snapBackend, loaded, *healthTimeout, flagPassed(fs, "health-timeout"), logger)
 			if err != nil {
 				return fmt.Errorf("scan: health settings: %w", err)
 			}
-			hs.applyTo(upd)
 			// verify-before-pull (the verify-before-pull design): --apply must respect the same trust
 			// gate the daemon uses; without this, scan --apply would silently
 			// pull unverified images.
