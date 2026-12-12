@@ -42,9 +42,6 @@ overrides:
   stacks:
     critical-stack:
       risk_override: breaking
-  containers:
-    "*-db":
-      risk_override: review
 `
 	if err := os.WriteFile(path, []byte(contents), 0o600); err != nil {
 		t.Fatalf("write tmp config: %v", err)

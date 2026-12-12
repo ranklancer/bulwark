@@ -189,9 +189,17 @@ export interface SettingsOverride {
   updated_at?: string;
 }
 
+/** A setting pinned by a CLI flag: dashboard edits are saved but ignored. */
+export interface PinnedSetting {
+  field: string; // "section.field"
+  flag: string;
+}
+
 export interface SettingsResponse {
   settings: SettingsOverride;
   sections: SettingsSection[];
+  pinned?: PinnedSetting[];
+  warnings?: string[];
 }
 
 export interface EffectiveConfigResponse {

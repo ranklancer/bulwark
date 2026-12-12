@@ -7,6 +7,7 @@ import (
 
 	"github.com/ranklancer/bulwark/internal/api"
 	"github.com/ranklancer/bulwark/internal/configstore"
+	"github.com/ranklancer/bulwark/internal/docker"
 	"github.com/ranklancer/bulwark/internal/notifier"
 	"github.com/ranklancer/bulwark/internal/scanner"
 	"github.com/ranklancer/bulwark/internal/store"
@@ -165,6 +166,8 @@ func applyEligibleUpdates(ctx context.Context, results []scanner.Result, u *upda
 		opts.PreUpdateHook = r.Container.Labels["bulwark.hook.pre-update"]
 		opts.PostUpdateHook = r.Container.Labels["bulwark.hook.post-update"]
 		opts.RollbackHook = r.Container.Labels["bulwark.hook.rollback"]
+		// Per-container health wait (bulwark.health.timeout); 0 = daemon default.
+		opts.HealthTimeout = docker.ParseLabels(r.Container.Labels).HealthTimeout
 		// Forward labels so verify-before-pull honors a break-glass override.
 		opts.Labels = r.Container.Labels
 		logger.Info("apply: starting", "container", r.Container.Name, "image", r.Container.Image, "level", r.Assessment.Level.String(), "snapshot_target", opts.SnapshotTarget, "project", project)
@@ -278,6 +281,9 @@ func applyEligibleDryRun(results []scanner.Result, st *store.Store, logger *slog
 // eligibleForApply implements the SAFE-or-approved-REVIEW rule. A nil store
 // disables the approval lookup, which means only SAFE updates qualify.
 func eligibleForApply(r scanner.Result, st *store.Store) bool {
+	if len(r.LabelProblems) > 0 {
+		return false // unusable bulwark.* labels: held, never auto-applied
+	}
 	switch r.Assessment.Level {
 	case types.RiskSafe:
 		return true
