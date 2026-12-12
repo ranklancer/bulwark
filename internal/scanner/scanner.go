@@ -78,6 +78,12 @@ type Result struct {
 	// honoured. The container is still scanned and notified about, but it is
 	// held: never auto-applied until the labels are fixed.
 	LabelProblems []string
+	// MonitorOnly is true when the operator set bulwark.monitor-only on the
+	// container: it is scanned and notified about, and never applied.
+	MonitorOnly bool
+	// Dependencies are the names from the operator's bulwark.depends-on label,
+	// used only to order apply (SortByDependencies).
+	Dependencies []string
 	// ImageBakedLabels lists the bulwark.* label keys the running image baked
 	// in. They have already been removed from Container.Labels; the apply
 	// pipeline also removes them from the recreated container so they are not
@@ -211,6 +217,17 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 		r.SkipReason = "bulwark.enable=false on container"
 		return r
 	}
+	// Opt-in mode: only an operator-set bulwark.enable=true manages a
+	// container. Image-baked labels were already dropped above, so a publisher
+	// cannot opt itself in. Unlabelled, mislabelled and unverifiable
+	// (image not inspectable) containers are all ignored: fail closed.
+	if s.Config.OptIn() && !overrides.OptedIn {
+		r.Skipped = true
+		r.SkipReason = "opt-in mode: container lacks bulwark.enable=true"
+		return r
+	}
+	r.MonitorOnly = overrides.MonitorOnly
+	r.Dependencies = overrides.DependsOn
 	// Fail closed on the apply side only: a bulwark.* label we cannot honour
 	// (typo, not implemented yet, or bad value) holds the container (never
 	// auto-applied, risk forced to at least REVIEW) but scanning continues so
@@ -317,6 +334,9 @@ func (s *Scanner) scanOne(ctx context.Context, c docker.Container) Result {
 				assessment.Security = &sa
 			}
 		}
+	}
+	if r.MonitorOnly {
+		assessment.Rationale = "MONITOR-ONLY (bulwark.monitor-only): reported, never applied. (" + assessment.Rationale + ")"
 	}
 	if len(overrides.Problems) > 0 {
 		if assessment.Level < types.RiskReview {

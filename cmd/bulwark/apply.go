@@ -311,6 +311,9 @@ func eligibleForApply(r scanner.Result, st *store.Store) bool {
 	if len(r.LabelProblems) > 0 {
 		return false // unusable bulwark.* labels: held, never auto-applied
 	}
+	if r.MonitorOnly {
+		return false // bulwark.monitor-only: scanned and notified, never applied
+	}
 	switch r.Assessment.Level {
 	case types.RiskSafe:
 		return true
