@@ -42,7 +42,7 @@ work complete without proof it is green.
 
 - `make gate` — `gofmt` (via `make fmt`), `go vet ./...`, `go build ./...`,
   `go test -race -count=1 ./...`.
-- `make lint` — `golangci-lint` (pinned `v1.61.0`; config `.golangci.yml`).
+- `make lint` — `golangci-lint` (pinned `v1.64.8`; config `.golangci.yml`).
 - `make cover` — **risk-tiered** per-package coverage floors
   (`scripts/coverage-floors.sh`; see `docs/the design notes-testing-quality-tiers.md`):
   security/logic packages carry an ~85% floor, the config/notifier base tier
@@ -53,9 +53,10 @@ work complete without proof it is green.
 - **Secret + PII scan** — `gitleaks` and `scripts/check-pii.sh` run on every
   push and in the pre-commit hook (`./scripts/install-hooks.sh`).
 - `goleak` (`go.uber.org/goleak`) guards against goroutine leaks in tests.
-- **Advisory, not yet blocking:** `make vuln` (`govulncheck v1.1.4`) and
-  `make sec` (`gosec v2.20.0`) — run them and act on real findings, but they
-  are gated on maintainer decisions (see the pipeline-hardening notes in
+- **Run on every PR, not yet required:** `make vuln` (`govulncheck v1.11.0`;
+  CI job `govulncheck`) and `make sec` (`gosec v2.30.0`; CI job `gosec`) —
+  run them and act on real findings; making them required checks is gated on
+  maintainer decisions (see the pipeline-hardening notes in
   internal engineering notes). Do not silently wire them into `gate-full`; do not regress them.
 
 Changes to the classifier (`internal/classifier`) need a test for every new
@@ -78,7 +79,8 @@ path **and** a rationale note for any policy change.
 
 ## Repo context
 
-- **Language/layout:** Go 1.22, module `github.com/ranklancer/bulwark`. A single
+- **Language/layout:** Go (the `toolchain` line in `go.mod` is the single
+  source of truth; CI reads it via `go-version-file`), module `github.com/ranklancer/bulwark`. A single
   static binary that embeds a React SPA. Small, deliberate dependency surface;
   it speaks the Docker Engine HTTP API directly (no Docker SDK).
 - **Directories:** `cmd/bulwark` (entrypoint), `internal/` (classifier, api,
@@ -87,9 +89,8 @@ path **and** a rationale note for any policy change.
 - **Build:** `go build ./cmd/bulwark`. The full SPA needs Node 22+:
   `cd web && npm ci && npm run build`. The committed `dist/` placeholder lets
   `go build` succeed without Node (serving the legacy dashboard).
-- **Install dev tooling:** `make tools` (pinned linter/vuln/sec versions; the
-  box bakes Go 1.22.12 with `GOTOOLCHAIN=local`, so `@latest` will fail — bump
-  pins deliberately).
+- **Install dev tooling:** `make tools` (pinned linter/vuln/sec versions; each
+  must build on the go.mod toolchain — bump pins deliberately, never `@latest`).
 
 ## Tier note
 

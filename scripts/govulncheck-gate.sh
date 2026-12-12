@@ -1,0 +1,108 @@
+#!/usr/bin/env bash
+# govulncheck gate, shared by the PR lane (ci.yml) and the post-merge/weekly
+# lane (expanded.yml). Moved verbatim out of expanded.yml so both lanes run
+# the identical fail-closed logic. See the comments below for the policy.
+set -euo pipefail
+go install "golang.org/x/vuln/cmd/govulncheck@$(make -s --no-print-directory print-govulncheck-version)"
+
+WORK="$(mktemp -d "${RUNNER_TEMP:-${TMPDIR:-/tmp}}/govulncheck.XXXXXX")"
+OUT="$WORK/govulncheck.json"
+GV_STDERR="$WORK/govulncheck.stderr"
+set +e
+govulncheck -format json ./... > "$OUT" 2> "$GV_STDERR"
+GV_EXIT=$?
+set -e
+
+# BLOCKER FIX: a non-zero exit from `govulncheck -format json` means the
+# scan did NOT complete (compile/build error, unresolved or renamed
+# dependency, vendor inconsistency, module-download flake, etc) -- it is
+# NEVER a signal that vulnerabilities were found. govulncheck emits its
+# `config` JSON object BEFORE package loading, so a run that dies during
+# package loading can still produce valid JSON containing the `config`
+# marker with ZERO findings, which would otherwise sail through every
+# guard below and print "0 non-stdlib findings -- PASS". Verified
+# empirically that `govulncheck -format json` exits 0 even with findings
+# present (126 findings, exit 0), so a non-zero exit unambiguously means
+# tool/scan error, never "vulnerabilities found" -- this check cannot
+# create a false-red. Fail loudly here, before any JSON parsing. Do NOT
+# remove this check.
+if [ "$GV_EXIT" -ne 0 ]; then
+  echo "::error::govulncheck exited $GV_EXIT -- scan did not complete, failing loudly (no vulnerability assessment was performed)" >&2
+  cat "$GV_STDERR" >&2 || true
+  exit 1
+fi
+
+if ! command -v jq >/dev/null 2>&1; then
+  echo "::error::jq is not available on this runner -- cannot gate govulncheck results, failing loudly" >&2
+  exit 1
+fi
+
+if [ ! -s "$OUT" ]; then
+  echo "::error::govulncheck produced no/empty output (tool exit $GV_EXIT) -- failing loudly rather than passing silently" >&2
+  cat "$GV_STDERR" >&2 || true
+  exit 1
+fi
+
+if ! jq empty "$OUT" >/dev/null 2>&1; then
+  echo "::error::govulncheck output is not valid JSON (tool exit $GV_EXIT) -- failing loudly" >&2
+  echo "--- raw output ---" >&2
+  cat "$OUT" >&2
+  echo "--- stderr ---" >&2
+  cat "$GV_STDERR" >&2 || true
+  exit 1
+fi
+
+# NOTE: govulncheck's JSON output is a stream of concatenated top-level
+# objects, not one JSON array. jq's `-e` bases its exit status on the
+# LAST top-level input's result, so a bare `select()` here is unreliable
+# across a multi-document stream -- always slurp (`-s`) into one array
+# first so `-e` evaluates a single boolean value.
+if ! jq -s -e 'any(.[]; .config != null)' "$OUT" >/dev/null 2>&1; then
+  echo "::error::govulncheck JSON has no 'config' marker -- output looks incomplete/unexpected, failing loudly" >&2
+  cat "$OUT" >&2
+  exit 1
+fi
+
+NONSTDLIB_COUNT=$(jq -s '[.[] | select(.finding != null) | select(.finding.trace[0].module != "stdlib")] | length' "$OUT")
+STDLIB_COUNT=$(jq -s '[.[] | select(.finding != null) | select(.finding.trace[0].module == "stdlib")] | length' "$OUT")
+STDLIB_OSV_COUNT=$(jq -s -r '[.[] | select(.finding != null) | select(.finding.trace[0].module == "stdlib") | .finding.osv] | unique | length' "$OUT")
+
+if [ "$NONSTDLIB_COUNT" -gt 0 ]; then
+  echo "::error::govulncheck found $NONSTDLIB_COUNT non-stdlib vulnerability finding(s) -- these are first-party or third-party module vulns and THIS FAILS THE BUILD" >&2
+  jq -s -r '.[] | select(.finding != null) | select(.finding.trace[0].module != "stdlib") | "  MODULE=" + .finding.trace[0].module + " OSV=" + .finding.osv + " SYMBOL=" + (.finding.trace[0].package // "?") + "." + (.finding.trace[0].function // "?")' "$OUT" >&2
+  exit 1
+fi
+
+echo "govulncheck: 0 non-stdlib findings -- PASS (build-blocking category clean)"
+echo "govulncheck: $STDLIB_COUNT stdlib/toolchain finding(s) across $STDLIB_OSV_COUNT distinct OSV id(s) (each must be in STDLIB_OSV_ACCEPTED, checked below)"
+
+# Stdlib drift detection, by OSV id (a set, not a count): a count misses one
+# CVE fixed and another landing in the same release, and a stale high count
+# lets new CVEs through silently. STDLIB_OSV_ACCEPTED lists the stdlib OSV
+# ids a maintainer has reviewed and accepted (space-separated). It is empty
+# on the go.mod toolchain, so ANY stdlib finding fails until it is reviewed
+# and either the toolchain is bumped or the id is added here with a reason.
+STDLIB_OSV_ACCEPTED=""
+NEW_STDLIB=0
+while read -r osv; do
+  [ -z "$osv" ] && continue
+  case " $STDLIB_OSV_ACCEPTED " in
+    *" $osv "*) ;;
+    *)
+      SYMS=$(jq -s -r --arg osv "$osv" '[.[] | select(.finding != null) | select(.finding.osv == $osv) | select(.finding.trace[0].module == "stdlib") | (.finding.trace[0].package // "?") + "." + (.finding.trace[0].function // "?")] | unique | join(", ")' "$OUT")
+      echo "::error::unreviewed stdlib vulnerability OSV=$osv SYMBOL(S)=$SYMS" >&2
+      NEW_STDLIB=1
+      ;;
+  esac
+done < <(jq -s -r '[.[] | select(.finding != null) | select(.finding.trace[0].module == "stdlib") | .finding.osv] | unique | .[]' "$OUT")
+if [ "$NEW_STDLIB" -ne 0 ]; then
+  echo "::error::bump the toolchain line in go.mod, or review and add the id(s) to STDLIB_OSV_ACCEPTED in scripts/govulncheck-gate.sh" >&2
+  exit 1
+fi
+
+echo "::group::Known-accepted stdlib/toolchain findings (root cause: go.mod toolchain patch level; remediation = bump the toolchain line in go.mod)"
+jq -s -r '[.[] | select(.finding != null) | select(.finding.trace[0].module == "stdlib") | .finding.osv] | unique | .[]' "$OUT" | while read -r osv; do
+  SYMS=$(jq -s -r --arg osv "$osv" '[.[] | select(.finding != null) | select(.finding.osv == $osv) | select(.finding.trace[0].module == "stdlib") | (.finding.trace[0].package // "?") + "." + (.finding.trace[0].function // "?")] | unique | join(", ")' "$OUT")
+  echo "  OSV=$osv SYMBOL(S)=$SYMS"
+done
+echo "::endgroup::"

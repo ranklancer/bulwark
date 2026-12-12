@@ -2,11 +2,11 @@ module github.com/ranklancer/bulwark
 
 go 1.25.0
 
-toolchain go1.26.5
+toolchain go1.26.12
 
 require gopkg.in/yaml.v3 v3.0.1
 
-require github.com/andybalholm/brotli v1.2.2
+require github.com/andybalholm/brotli v1.2.7
 
 require (
 	github.com/testcontainers/testcontainers-go v0.34.1
