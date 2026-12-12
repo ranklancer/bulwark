@@ -525,6 +525,9 @@ func (u *Updater) recoverBeforeCreate(res *Result, old *docker.ContainerInspect,
 // at the end of its grace period; restarting before then gets a 304 on a
 // container that is about to die. If the window passes with the container
 // still running, the daemon is not stopping it and it is left as it is.
+// An inspect error is not terminal (an overloaded daemon is the usual
+// reason the stop failed): polling continues to the deadline and the
+// restart is still attempted. Only a container that is gone stops it.
 func (u *Updater) waitStopSettled(ctx context.Context, old *docker.ContainerInspect) error {
 	interval := u.HealthInterval
 	if interval <= 0 {
@@ -533,13 +536,10 @@ func (u *Updater) waitStopSettled(ctx context.Context, old *docker.ContainerInsp
 	deadline := time.Now().Add(u.stopSettleWindow(old))
 	for {
 		insp, err := u.Docker.InspectContainer(ctx, old.ID)
-		if err != nil {
-			return fmt.Errorf("wait for stop to settle: %w", err)
-		}
-		if insp == nil {
+		if err == nil && insp == nil {
 			return errors.New("wait for stop to settle: old container not found")
 		}
-		if !insp.Running || !time.Now().Before(deadline) {
+		if (err == nil && !insp.Running) || !time.Now().Before(deadline) {
 			return nil
 		}
 		t := time.NewTimer(interval)
@@ -688,6 +688,7 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 	// Phase 1: take the new container away. Its own context, sized to the
 	// stop grace period, so a slow stop cannot eat the restore's budget.
 	newGone := true
+	destroyUnused := false
 	if newID != "" {
 		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 		if err := u.Docker.StopContainer(ctx, newID, u.StopTimeoutSec); err != nil {
@@ -711,12 +712,10 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		// snapshot, and a needless restore that fails would turn a harmless
 		// abort into an outage (ZFS rollback -r also destroys newer
 		// snapshots). The snapshot is destroyed instead.
+		// The destroy waits until after phase 3, so a slow destroy (restic
+		// prune) does not keep the service down.
 		if u.Snapshots != nil && snapshotID != "" && newID == "" {
-			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
-			if err := u.Snapshots.Destroy(ctx, snapshotID); err != nil {
-				logger.Warn("updater: failed to destroy unused filesystem snapshot", "id", snapshotID, "err", err)
-			}
-			cancel()
+			destroyUnused = true
 		} else if u.Snapshots != nil && snapshotID != "" {
 			ctx, cancel := context.WithTimeout(context.Background(), u.restoreTimeout())
 			if err := u.Snapshots.Restore(ctx, snapshotID); err != nil {
@@ -732,8 +731,11 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 		ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
 		runningAs := originalName
 		if err := u.Docker.RenameContainer(ctx, oldID, originalName); err != nil {
-			runningAs = preservedName
-			fail("rename old back: %w", err)
+			// The daemon may have applied a rename whose response was lost.
+			if insp, ierr := u.Docker.InspectContainer(ctx, oldID); ierr != nil || insp == nil || insp.NameWithoutSlash() != originalName {
+				runningAs = preservedName
+				fail("rename old back: %w", err)
+			}
 		}
 		if dataOK {
 			if err := u.startAndConfirm(ctx, oldID); err != nil {
@@ -745,6 +747,15 @@ func (u *Updater) rollbackPreserved(oldID, originalName, preservedName, newID, s
 			fail("old container left stopped as %s: its data could not be restored; restore snapshot %q by hand before starting it", runningAs, snapshotID)
 		}
 		cancel()
+
+		if destroyUnused {
+			ctx, cancel := context.WithTimeout(context.Background(), u.recoveryTimeout())
+			if err := u.Snapshots.Destroy(ctx, snapshotID); err != nil {
+				logger.Warn("updater: failed to destroy unused filesystem snapshot", "id", snapshotID, "err", err)
+			}
+			cancel()
+			snapshotID = "" // gone: the rollback hook must not be handed it
+		}
 	}
 
 	if len(rbErrs) > 0 {

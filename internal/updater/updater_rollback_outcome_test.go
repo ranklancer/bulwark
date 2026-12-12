@@ -565,3 +565,107 @@ func TestOutcome_RollbackErrorsKeepTheirType(t *testing.T) {
 		t.Errorf("rollback error spans lines: %q", res.Err)
 	}
 }
+
+// --- review round 2 ---------------------------------------------------------
+
+// orderedSnapshots logs Destroy into the docker op log so tests can assert
+// the snapshot is destroyed only after the old container is back.
+type orderedSnapshots struct {
+	fakeSnapshotBackend
+	d *outcomeDocker
+}
+
+func (o *orderedSnapshots) Destroy(ctx context.Context, id string) error {
+	o.d.ops = append(o.d.ops, "destroy:"+id)
+	return o.fakeSnapshotBackend.Destroy(ctx, id)
+}
+
+func assertDestroyAfterStart(t *testing.T, ops []string) {
+	t.Helper()
+	started, destroyed := -1, -1
+	for i, op := range ops {
+		if op == "start:old-id" {
+			started = i
+		}
+		if strings.HasPrefix(op, "destroy:") {
+			destroyed = i
+		}
+	}
+	if started < 0 || destroyed < 0 || destroyed < started {
+		t.Errorf("snapshot destroyed before the old container restarted (start=%d destroy=%d)\nops: %v", started, destroyed, ops)
+	}
+}
+
+func TestOutcome_RenameFailure_DestroyAfterRestart(t *testing.T) {
+	d := newOutcomeDocker()
+	d.failNth["rename"] = 1
+	u := fastUpdater(d)
+	u.Snapshots = &orderedSnapshots{d: d}
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{SnapshotTarget: "tank/app"})
+	assertOutcome(t, res, OutcomeStopFailedRestored)
+	assertDestroyAfterStart(t, d.ops)
+}
+
+func TestOutcome_CreateFailure_DestroyAfterRestartAndHookNotHandedIt(t *testing.T) {
+	d := newOutcomeDocker()
+	d.failurePoints["create"] = errors.New("bad config")
+	hr := hooks.NewFakeRunner()
+	hr.On("/hooks/rb.sh", nil, nil)
+	u := fastUpdater(d)
+	u.Snapshots = &orderedSnapshots{d: d}
+	u.Hooks = hr
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0",
+		ApplyOptions{SnapshotTarget: "tank/app", RollbackHook: "/hooks/rb.sh"})
+	assertOutcome(t, res, OutcomeRolledBack)
+	assertDestroyAfterStart(t, d.ops)
+	if calls := hr.Calls(); len(calls) != 1 || calls[0].Ctx.SnapshotID != "" {
+		t.Errorf("rollback hook handed a destroyed snapshot: %+v", calls)
+	}
+}
+
+// flakyInspect fails the first old-container inspect after a failed stop.
+type flakyInspect struct {
+	*outcomeDocker
+	failed bool
+}
+
+func (f *flakyInspect) InspectContainer(ctx context.Context, id string) (*docker.ContainerInspect, error) {
+	if id == "old-id" && f.calls["stop"] > 0 && !f.failed {
+		f.failed = true
+		f.ops = append(f.ops, "inspect-fail:old-id")
+		return nil, errors.New("daemon busy")
+	}
+	return f.outcomeDocker.InspectContainer(ctx, id)
+}
+
+func TestOutcome_StopFailure_InspectErrorStillRestarts(t *testing.T) {
+	d := newOutcomeDocker()
+	d.failNth["stop"] = 1
+	d.old().Running = false
+	u := fastUpdater(&flakyInspect{outcomeDocker: d})
+	u.stopSettle = time.Minute
+	res := u.ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeStopFailedRestored)
+	if !containsOp(d.ops, "inspect-fail:old-id") || !d.old().Running {
+		t.Errorf("inspect error stopped the restart\nops: %v", d.ops)
+	}
+}
+
+// renameBackApplied applies the rename back (second rename) but reports an error.
+type renameBackApplied struct{ *outcomeDocker }
+
+func (r *renameBackApplied) RenameContainer(ctx context.Context, id, name string) error {
+	r.calls["rename"]++
+	_ = r.fakeDocker.RenameContainer(ctx, id, name)
+	if r.calls["rename"] == 2 {
+		return errors.New("client timeout")
+	}
+	return nil
+}
+
+func TestOutcome_RenameBackAppliedButReportedFailed_CleanRollback(t *testing.T) {
+	d := newOutcomeDocker()
+	d.healthTimeline = unhealthyAfterStart
+	res := fastUpdater(&renameBackApplied{d}).ApplyWithOptions(context.Background(), "old-id", "ghcr.io/owner/app:2.0", ApplyOptions{})
+	assertOutcome(t, res, OutcomeRolledBack)
+}
